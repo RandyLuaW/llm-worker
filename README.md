@@ -21,9 +21,11 @@
 
 ### 方式一：可视化配置界面（推荐）
 
-```bash
-python llm_worker.py ui
-```
+Windows 用户可双击或直接运行一键启动脚本（自动探测 Python 与 UTF-8 编码，无需手敲参数）：
+
+- 双击运行 `launch-webui.cmd`（命令提示符快捷启动，支持透传 `--port` / `--no-browser` / `--config` 等参数）
+- 或在 PowerShell 运行 `.\launch-webui.ps1`（支持 `-Port`、`-HostAddr`、`-ConfigPath`、`-NoBrowser`）
+- 跨平台命令行启动：`python llm_worker.py ui`
 
 浏览器将自动打开本地配置页（仅监听 `127.0.0.1` 随机端口并带一次性会话令牌）：
 1. 填写网关 `base_url` 与密钥（推荐使用 `api_key_file` 或环境变量）；
