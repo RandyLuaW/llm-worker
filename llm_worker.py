@@ -23,7 +23,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
+from datetime import datetime, timezone
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -39,9 +41,23 @@ for _stream_name in ("stdin", "stdout", "stderr"):
         except (AttributeError, ValueError):
             pass
 
-SKILL_DIR = Path(__file__).resolve().parent
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if _SCRIPT_DIR.name == "scripts" and (
+    (_SCRIPT_DIR.parent / "config.json").exists() or (_SCRIPT_DIR.parent / "SKILL.md").exists()
+):
+    SKILL_DIR = _SCRIPT_DIR.parent
+else:
+    SKILL_DIR = _SCRIPT_DIR
 DEFAULT_CONFIG_PATH = SKILL_DIR / "config.json"
-USER_CONFIG_PATH = Path(os.environ.get("LLM_WORKER_CONFIG") or (Path.home() / ".config" / "llm-worker" / "config.json")).expanduser()
+USER_CONFIG_PATH = Path(
+    os.environ.get("LLM_WORKER_CONFIG") or (Path.home() / ".config" / "llm-worker" / "config.json")
+).expanduser()
+
+DEFAULT_MODEL_TIERS: dict[str, dict[str, Any]] = {
+    "low_cost_medium_capability": {"label": "低价 · 中等能力", "models": []},
+    "mid_cost_medium_capability": {"label": "中价 · 中等能力", "models": []},
+    "high_cost_strong_capability": {"label": "高价 · 强能力（默认不下放）", "models": []},
+}
 
 DEFAULT_AUDIT_CHECKLIST = [
     "边界条件与空值/越界/除零/空集合处理缺陷",
@@ -59,6 +75,38 @@ IGNORE_DIRS = {
 
 
 @dataclass(frozen=True)
+class ModelParams:
+    context_window: int | None = None
+    max_tokens: int | None = None
+    max_tokens_field: str = "max_tokens"
+    temperature: float | None = None
+    top_p: float | None = None
+    supports_temperature: bool = True
+    supports_json_mode: bool | None = None
+    supports_reasoning: bool = False
+    reasoning_effort: str = ""
+    owned_by: str = ""
+    probe_source: str = ""
+    probed_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "context_window": self.context_window,
+            "max_tokens": self.max_tokens,
+            "max_tokens_field": self.max_tokens_field,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "supports_temperature": self.supports_temperature,
+            "supports_json_mode": self.supports_json_mode,
+            "supports_reasoning": self.supports_reasoning,
+            "reasoning_effort": self.reasoning_effort,
+            "owned_by": self.owned_by,
+            "probe_source": self.probe_source,
+            "probed_at": self.probed_at,
+        }
+
+
+@dataclass(frozen=True)
 class WorkerConfig:
     base_url: str
     api_key: str
@@ -68,6 +116,16 @@ class WorkerConfig:
     max_concurrency: int
     max_file_bytes: int
     model_tiers: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+    provider_id: str = "default"
+    provider_name: str = ""
+    extra_headers: tuple[tuple[str, str], ...] = ()
+    model_params: tuple[tuple[str, ModelParams], ...] = ()
+
+    def get_model_params(self, model_id: str) -> ModelParams | None:
+        for mid, mp in self.model_params:
+            if mid == model_id:
+                return mp
+        return None
 
 
 def _load_json_file(path: Path, required: bool = False) -> dict[str, Any]:
@@ -90,6 +148,76 @@ def _validate_base_url(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"非法的 base_url: {url!r}（仅支持 http:// 或 https://）")
     return clean
+
+
+def _coerce_optional_int(val: Any, min_val: int = 1) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv >= min_val else None
+
+
+def _coerce_optional_float(val: Any, min_val: float = 0.0, max_val: float = 2.0) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if fv < min_val or fv > max_val:
+        return None
+    return round(fv, 4)
+
+
+def _normalize_extra_headers(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks = str(k).strip()
+        if ks and v is not None:
+            out[ks] = str(v).strip()
+    return out
+
+
+def normalize_model_params(raw: Any) -> ModelParams:
+    if not isinstance(raw, dict):
+        return ModelParams()
+    field = str(raw.get("max_tokens_field") or "max_tokens").strip()
+    if field not in ("max_tokens", "max_completion_tokens"):
+        field = "max_tokens"
+    sup_temp = raw.get("supports_temperature")
+    sup_json = raw.get("supports_json_mode")
+    sup_reason = raw.get("supports_reasoning")
+    return ModelParams(
+        context_window=_coerce_optional_int(raw.get("context_window"), 256),
+        max_tokens=_coerce_optional_int(raw.get("max_tokens"), 16),
+        max_tokens_field=field,
+        temperature=_coerce_optional_float(raw.get("temperature"), 0.0, 2.0),
+        top_p=_coerce_optional_float(raw.get("top_p"), 0.0, 1.0),
+        supports_temperature=True if sup_temp is None else bool(sup_temp),
+        supports_json_mode=None if sup_json is None else bool(sup_json),
+        supports_reasoning=bool(sup_reason) if sup_reason is not None else False,
+        reasoning_effort=str(raw.get("reasoning_effort") or "").strip(),
+        owned_by=str(raw.get("owned_by") or "").strip(),
+        probe_source=str(raw.get("probe_source") or "").strip(),
+        probed_at=str(raw.get("probed_at") or "").strip(),
+    )
+
+
+def _normalize_models_map(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        mid = str(k).strip()
+        if not mid:
+            continue
+        out[mid] = normalize_model_params(v).to_dict()
+    return out
 
 
 def _normalize_allowed_models(raw: Any, source_name: str) -> tuple[str, ...]:
@@ -143,6 +271,93 @@ def _normalize_model_tiers(raw: Any) -> tuple[tuple[str, str, tuple[str, ...]], 
     return tuple(out)
 
 
+def _tiers_to_dict(tiers: tuple[tuple[str, str, tuple[str, ...]], ...]) -> dict[str, dict[str, Any]]:
+    if not tiers:
+        return {k: {"label": v["label"], "models": list(v["models"])} for k, v in DEFAULT_MODEL_TIERS.items()}
+    return {k: {"label": lbl, "models": list(ms)} for k, lbl, ms in tiers}
+
+
+def normalize_provider_config(pid: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a single provider dict into canonical schema v2 shape."""
+    if not isinstance(raw, dict):
+        raw = {}
+    allowed_raw = raw.get("allowed_models")
+    allowed = list(_normalize_allowed_models(allowed_raw, f"provider[{pid}]")) if isinstance(allowed_raw, list) else []
+    tiers_tuple = _normalize_model_tiers(raw.get("model_tiers")) if isinstance(raw.get("model_tiers"), dict) else ()
+    timeout_val = _coerce_optional_int(raw.get("timeout_sec"), 1) or 120
+    conc_val = _coerce_optional_int(raw.get("max_concurrency"), 1) or 3
+    conc_val = max(1, min(8, conc_val))
+    max_bytes_val = _coerce_optional_int(raw.get("max_file_bytes"), 4096) or 160000
+    return {
+        "name": str(raw.get("name") or pid).strip() or pid,
+        "api_type": str(raw.get("api_type") or "openai_compat").strip() or "openai_compat",
+        "base_url": str(raw.get("base_url") or "").strip(),
+        "api_key": str(raw.get("api_key") or "").strip(),
+        "api_key_file": str(raw.get("api_key_file") or "").strip(),
+        "api_key_env": str(raw.get("api_key_env") or "LLM_WORKER_API_KEY").strip(),
+        "default_model": str(raw.get("default_model") or "").strip(),
+        "allowed_models": allowed,
+        "model_tiers": _tiers_to_dict(tiers_tuple),
+        "timeout_sec": timeout_val,
+        "max_concurrency": conc_val,
+        "max_file_bytes": max_bytes_val,
+        "extra_headers": _normalize_extra_headers(raw.get("extra_headers")),
+        "models": _normalize_models_map(raw.get("models")),
+    }
+
+
+def normalize_config_doc(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Convert v1 flat config or v2 multi-provider config into canonical v2 document."""
+    if not isinstance(raw, dict) or not raw:
+        return {
+            "schema_version": 2,
+            "active_provider": "default",
+            "providers": {"default": normalize_provider_config("default", {"name": "默认提供商"})},
+        }
+    if isinstance(raw.get("providers"), dict) and raw["providers"]:
+        providers: dict[str, dict[str, Any]] = {}
+        for k, v in raw["providers"].items():
+            pid = str(k).strip()
+            if not pid or not isinstance(v, dict):
+                continue
+            providers[pid] = normalize_provider_config(pid, v)
+        if not providers:
+            providers["default"] = normalize_provider_config("default", {"name": "默认提供商"})
+        active = str(raw.get("active_provider") or "").strip()
+        if active not in providers:
+            active = next(iter(providers.keys()))
+        return {
+            "schema_version": 2,
+            "active_provider": active,
+            "providers": providers,
+        }
+    p_data = dict(raw)
+    p_data.setdefault("name", "默认提供商")
+    return {
+        "schema_version": 2,
+        "active_provider": "default",
+        "providers": {"default": normalize_provider_config("default", p_data)},
+    }
+
+
+def _extract_provider_view(raw_cfg: dict[str, Any], provider_id: str | None) -> tuple[str, dict[str, Any]]:
+    if not isinstance(raw_cfg, dict) or not raw_cfg:
+        return ("default", {})
+    if isinstance(raw_cfg.get("providers"), dict):
+        provs = raw_cfg["providers"]
+        chosen = (provider_id or "").strip() or str(raw_cfg.get("active_provider") or "").strip()
+        if chosen and isinstance(provs.get(chosen), dict):
+            return (chosen, provs[chosen])
+        if not provider_id and provs:
+            first_k = next(iter(provs.keys()))
+            if isinstance(provs[first_k], dict):
+                return (str(first_k), provs[first_k])
+        return (chosen or "default", {})
+    if not provider_id or provider_id == "default":
+        return ("default", raw_cfg)
+    return (provider_id, {})
+
+
 def _same_endpoint(url_a: str, url_b: str) -> bool:
     pa = urllib.parse.urlparse(url_a)
     pb = urllib.parse.urlparse(url_b)
@@ -164,8 +379,8 @@ def _enforce_allowed_model(model_id: str, allowed_models: tuple[str, ...]) -> No
 
 def _resolve_whitelist(
     resolved_url: str,
-    user_cfg: dict[str, Any],
-    skill_cfg: dict[str, Any],
+    user_prov: dict[str, Any],
+    skill_prov: dict[str, Any],
 ) -> tuple[str, ...]:
     """Pick the model whitelist that applies to `resolved_url`.
 
@@ -176,9 +391,11 @@ def _resolve_whitelist(
     User config wins over the shipped template.
     """
     for source_name, cfg in (
-        (str(USER_CONFIG_PATH), user_cfg),
-        (str(DEFAULT_CONFIG_PATH), skill_cfg),
+        (str(USER_CONFIG_PATH), user_prov),
+        (str(DEFAULT_CONFIG_PATH), skill_prov),
     ):
+        if not cfg:
+            continue
         raw = cfg.get("allowed_models")
         if raw is None:
             continue
@@ -191,18 +408,86 @@ def _resolve_whitelist(
     return ()
 
 
+def resolve_provider_api_key(
+    *,
+    api_key: str | None = None,
+    key_file: str | None = None,
+    api_key_env: str | None = None,
+    fallback_key: str = "",
+    fallback_key_file: str = "",
+    required: bool = True,
+) -> str:
+    """Resolve API key using standard precedence: explicit > env > inline > key_file."""
+    env_key_name = (api_key_env or "LLM_WORKER_API_KEY").strip()
+    resolved_key = (
+        (api_key or "").strip()
+        or (os.environ.get(env_key_name, "") if env_key_name else "").strip()
+        or os.environ.get("LLM_WORKER_API_KEY", "").strip()
+        or (fallback_key or "").strip()
+    )
+    if not resolved_key:
+        kf_raw = (
+            (key_file or "").strip()
+            or os.environ.get("LLM_WORKER_KEY_FILE", "").strip()
+            or (fallback_key_file or "").strip()
+        )
+        if kf_raw:
+            kf = Path(kf_raw).expanduser()
+            if not kf.is_file():
+                raise FileNotFoundError(
+                    f"找不到 API key 文件: {kf}；请检查网关密钥或设置环境变量 LLM_WORKER_API_KEY"
+                )
+            resolved_key = kf.read_text(encoding="utf-8", errors="replace").strip()
+    if not resolved_key and required:
+        raise ValueError("未能获取 API key：请传入 --api-key、设置 LLM_WORKER_API_KEY 或配置 api_key_file")
+    return resolved_key
+
+
 def resolve_config(
     *,
+    provider: str | None = None,
     model: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     key_file: str | None = None,
     timeout_sec: int | None = None,
+    require_model: bool = True,
 ) -> WorkerConfig:
     """Resolve config with precedence: explicit args > env > user config > skill default config."""
     skill_cfg = _load_json_file(DEFAULT_CONFIG_PATH, required=False)
     user_cfg = _load_json_file(USER_CONFIG_PATH, required=False)
-    merged: dict[str, Any] = {**skill_cfg, **user_cfg}
+
+    requested_provider = (provider or "").strip() or os.environ.get("LLM_WORKER_PROVIDER", "").strip() or None
+    if requested_provider:
+        u_pid, user_prov = _extract_provider_view(user_cfg, requested_provider)
+        s_pid, skill_prov = _extract_provider_view(skill_cfg, requested_provider)
+        if not user_prov and not skill_prov:
+            known: set[str] = set()
+            for raw_doc in (skill_cfg, user_cfg):
+                if isinstance(raw_doc.get("providers"), dict):
+                    known.update(str(k) for k in raw_doc["providers"].keys())
+                elif raw_doc:
+                    known.add("default")
+            raise ValueError(
+                f"未找到名为 `{requested_provider}` 的提供商配置；可用提供商: {', '.join(sorted(known)) or '(无)'}"
+            )
+        active_pid = requested_provider
+    else:
+        u_pid, user_prov = _extract_provider_view(user_cfg, None)
+        s_pid, skill_prov = _extract_provider_view(skill_cfg, u_pid if user_prov else None)
+        active_pid = u_pid if user_prov else s_pid
+
+    merged: dict[str, Any] = {**skill_prov, **user_prov}
+    merged_models: dict[str, Any] = {}
+    if isinstance(skill_prov.get("models"), dict):
+        merged_models.update(skill_prov["models"])
+    if isinstance(user_prov.get("models"), dict):
+        merged_models.update(user_prov["models"])
+
+    merged_headers = {
+        **_normalize_extra_headers(skill_prov.get("extra_headers")),
+        **_normalize_extra_headers(user_prov.get("extra_headers")),
+    }
 
     raw_url = (
         (base_url or "").strip()
@@ -212,22 +497,23 @@ def resolve_config(
     if not raw_url:
         raise ValueError(
             "未配置 base_url：请设置环境变量 LLM_WORKER_BASE_URL、传入 --base-url，"
-            "或在用户配置文件中填写 base_url"
+            "或运行 `llm_worker.py ui` 在可视化界面中配置"
         )
     resolved_url = _validate_base_url(raw_url)
-    allowed_models = _resolve_whitelist(resolved_url, user_cfg, skill_cfg)
+    allowed_models = _resolve_whitelist(resolved_url, user_prov, skill_prov)
 
     resolved_model = (
         (model or "").strip()
         or os.environ.get("LLM_WORKER_MODEL", "").strip()
         or str(merged.get("default_model") or "").strip()
     )
-    if not resolved_model:
+    if not resolved_model and require_model:
         raise ValueError(
             "未配置模型：请在调用时传 --model、设置环境变量 LLM_WORKER_MODEL，"
             "或在配置文件中填写 default_model"
         )
-    _enforce_allowed_model(resolved_model, allowed_models)
+    if resolved_model:
+        _enforce_allowed_model(resolved_model, allowed_models)
 
     resolved_timeout = int(
         timeout_sec
@@ -240,29 +526,20 @@ def resolve_config(
     max_conc = max(1, min(8, int(merged.get("max_concurrency") or 3)))
     max_bytes = max(4096, int(merged.get("max_file_bytes") or 160000))
 
-    env_key_name = str(merged.get("api_key_env") or "LLM_WORKER_API_KEY").strip()
-    resolved_key = (
-        (api_key or "").strip()
-        or (os.environ.get(env_key_name, "") if env_key_name else "").strip()
-        or os.environ.get("LLM_WORKER_API_KEY", "").strip()
-        or str(merged.get("api_key") or "").strip()
+    resolved_key = resolve_provider_api_key(
+        api_key=api_key,
+        key_file=key_file,
+        api_key_env=str(merged.get("api_key_env") or "LLM_WORKER_API_KEY"),
+        fallback_key=str(merged.get("api_key") or ""),
+        fallback_key_file=str(merged.get("api_key_file") or ""),
+        required=True,
     )
-    if not resolved_key:
-        kf_raw = (
-            (key_file or "").strip()
-            or os.environ.get("LLM_WORKER_KEY_FILE", "").strip()
-            or str(merged.get("api_key_file") or "").strip()
-        )
-        if kf_raw:
-            kf = Path(kf_raw).expanduser()
-            if not kf.is_file():
-                raise FileNotFoundError(
-                    f"找不到 API key 文件: {kf}；请检查网关密钥或设置环境变量 LLM_WORKER_API_KEY"
-                )
-            resolved_key = kf.read_text(encoding="utf-8", errors="replace").strip()
 
-    if not resolved_key:
-        raise ValueError("未能获取 API key：请传入 --api-key、设置 LLM_WORKER_API_KEY 或配置 api_key_file")
+    model_params_tuple = tuple(
+        (str(mid).strip(), normalize_model_params(mval))
+        for mid, mval in merged_models.items()
+        if str(mid).strip()
+    )
 
     return WorkerConfig(
         base_url=resolved_url,
@@ -273,6 +550,10 @@ def resolve_config(
         max_concurrency=max_conc,
         max_file_bytes=max_bytes,
         model_tiers=_normalize_model_tiers(merged.get("model_tiers")),
+        provider_id=active_pid,
+        provider_name=str(merged.get("name") or active_pid),
+        extra_headers=tuple(merged_headers.items()),
+        model_params=model_params_tuple,
     )
 
 
@@ -289,18 +570,26 @@ def _urlopen_for(url: str, req: urllib.request.Request, timeout: int):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def http_json(
-    cfg: WorkerConfig,
+def _http_request_json(
+    base_url: str,
+    api_key: str,
     path: str,
     *,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    url = cfg.base_url + path
-    headers = {
-        "Authorization": f"Bearer {cfg.api_key}",
-        "Accept": "application/json",
-    }
+    timeout_sec: int = 120,
+    extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
+) -> Any:
+    clean_base = _validate_base_url(base_url)
+    url = clean_base + path
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        items = extra_headers.items() if isinstance(extra_headers, dict) else extra_headers
+        for hk, hv in items:
+            if hk and hv is not None:
+                headers[str(hk)] = str(hv)
     data_bytes: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -308,12 +597,12 @@ def http_json(
 
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
     try:
-        with _urlopen_for(url, req, cfg.timeout_sec) as resp:
+        with _urlopen_for(url, req, timeout_sec) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            err_body = exc.read().decode("utf-8", errors="replace")[:500]
         except Exception:
             pass
         hint = ""
@@ -328,15 +617,78 @@ def http_json(
             extra = "；请确认本地网关已启动且 base_url 可达"
         raise RuntimeError(f"无法连接到 {url}: {exc.reason}{extra}") from exc
     except TimeoutError as exc:
-        raise RuntimeError(f"请求 {url} 超时（>{cfg.timeout_sec}s）") from exc
+        raise RuntimeError(f"请求 {url} 超时（>{timeout_sec}s）") from exc
 
     try:
-        parsed = json.loads(raw)
+        return json.loads(raw)
     except Exception as exc:
         raise RuntimeError(f"接口 {path} 返回了非 JSON 内容: {raw[:240]}") from exc
+
+
+def http_json(
+    cfg: WorkerConfig,
+    path: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    parsed = _http_request_json(
+        cfg.base_url,
+        cfg.api_key,
+        path,
+        method=method,
+        payload=payload,
+        timeout_sec=cfg.timeout_sec,
+        extra_headers=cfg.extra_headers,
+    )
     if not isinstance(parsed, dict):
         raise RuntimeError(f"接口 {path} 返回顶层非 JSON 对象")
     return parsed
+
+
+def _build_chat_payload(
+    model_id: str,
+    messages: list[dict[str, str]],
+    *,
+    params: ModelParams | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    response_format: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": model_id,
+        "messages": messages,
+    }
+    supports_temp = True if params is None else params.supports_temperature
+    if supports_temp:
+        eff_temp = temperature if temperature is not None else (
+            params.temperature if (params and params.temperature is not None) else 0.2
+        )
+        body["temperature"] = eff_temp
+    if params and params.top_p is not None:
+        body["top_p"] = params.top_p
+
+    if max_tokens is not None and params and params.max_tokens is not None:
+        eff_max = min(max_tokens, params.max_tokens)
+    elif max_tokens is not None:
+        eff_max = max_tokens
+    elif params and params.max_tokens is not None:
+        eff_max = params.max_tokens
+    else:
+        eff_max = 4096
+
+    tokens_field = (
+        params.max_tokens_field
+        if (params and params.max_tokens_field in ("max_tokens", "max_completion_tokens"))
+        else "max_tokens"
+    )
+    body[tokens_field] = eff_max
+
+    if params and params.reasoning_effort:
+        body["reasoning_effort"] = params.reasoning_effort
+    if response_format is not None:
+        body["response_format"] = response_format
+    return body
 
 
 def chat_completion(
@@ -344,17 +696,19 @@ def chat_completion(
     messages: list[dict[str, str]],
     *,
     model: str | None = None,
-    temperature: float = 0.2,
-    max_tokens: int = 4096,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     use_model = (model or cfg.default_model).strip()
     _enforce_allowed_model(use_model, cfg.allowed_models)
-    body: dict[str, Any] = {
-        "model": use_model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
+    mp = cfg.get_model_params(use_model)
+    body = _build_chat_payload(
+        use_model,
+        messages,
+        params=mp,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
     resp = http_json(cfg, "/chat/completions", method="POST", payload=body)
     choices = resp.get("choices") or []
     if not choices or not isinstance(choices, list):
@@ -473,6 +827,442 @@ def _tier_of(cfg: WorkerConfig) -> dict[str, str]:
     return mapping
 
 
+def _now_iso_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_model_metadata(raw_item: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized model parameters from an OpenAI-compatible /models entry."""
+    mid = str(raw_item.get("id") or "").strip()
+    owned_by = str(raw_item.get("owned_by") or raw_item.get("provider") or "").strip()
+    top_provider = raw_item.get("top_provider") if isinstance(raw_item.get("top_provider"), dict) else {}
+    limits = raw_item.get("limits") if isinstance(raw_item.get("limits"), dict) else {}
+    capabilities = raw_item.get("capabilities") if isinstance(raw_item.get("capabilities"), dict) else {}
+    supported_params = raw_item.get("supported_parameters")
+    sp_set = {str(x).strip().lower() for x in supported_params} if isinstance(supported_params, list) else set()
+
+    ctx = None
+    for cand in (
+        raw_item.get("context_length"),
+        raw_item.get("context_window"),
+        raw_item.get("max_model_len"),
+        raw_item.get("max_context_length"),
+        raw_item.get("input_token_limit"),
+        top_provider.get("context_length"),
+        limits.get("context"),
+    ):
+        ctx = _coerce_optional_int(cand, 256)
+        if ctx is not None:
+            break
+
+    max_out = None
+    for cand in (
+        raw_item.get("max_output_tokens"),
+        raw_item.get("max_completion_tokens"),
+        raw_item.get("max_tokens"),
+        raw_item.get("output_token_limit"),
+        top_provider.get("max_completion_tokens"),
+        limits.get("output"),
+    ):
+        max_out = _coerce_optional_int(cand, 16)
+        if max_out is not None:
+            break
+
+    supports_temp = True
+    if sp_set and "temperature" not in sp_set:
+        supports_temp = False
+
+    supports_json: bool | None = None
+    if sp_set:
+        supports_json = ("response_format" in sp_set or "structured_outputs" in sp_set)
+    elif "json_mode" in capabilities:
+        supports_json = bool(capabilities.get("json_mode"))
+
+    supports_reasoning = False
+    if sp_set and ("reasoning" in sp_set or "include_reasoning" in sp_set or "reasoning_effort" in sp_set):
+        supports_reasoning = True
+    elif capabilities.get("reasoning") or raw_item.get("reasoning"):
+        supports_reasoning = True
+
+    tokens_field = "max_completion_tokens" if (
+        sp_set and "max_completion_tokens" in sp_set and "max_tokens" not in sp_set
+    ) else "max_tokens"
+
+    has_meta = any(x is not None for x in (ctx, max_out)) or bool(sp_set) or bool(capabilities)
+    params = ModelParams(
+        context_window=ctx,
+        max_tokens=max_out,
+        max_tokens_field=tokens_field,
+        temperature=0.2 if supports_temp else None,
+        top_p=None,
+        supports_temperature=supports_temp,
+        supports_json_mode=supports_json,
+        supports_reasoning=supports_reasoning,
+        reasoning_effort="",
+        owned_by=owned_by,
+        probe_source="api_metadata" if has_meta else "default",
+        probed_at=_now_iso_utc(),
+    )
+    return {
+        "id": mid,
+        "owned_by": owned_by,
+        "has_metadata": has_meta,
+        "params": params.to_dict(),
+    }
+
+
+def _try_ollama_context(base_url: str, model_id: str, timeout_sec: int) -> int | None:
+    """Best-effort context_length lookup for local Ollama servers (/api/show)."""
+    parsed = urllib.parse.urlparse(base_url)
+    if not _is_loopback_url(base_url) or parsed.port != 11434:
+        return None
+    root_url = f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        info = _http_request_json(
+            root_url,
+            "",
+            "/api/show",
+            method="POST",
+            payload={"name": model_id},
+            timeout_sec=min(5, timeout_sec),
+        )
+        if not isinstance(info, dict):
+            return None
+        mi = info.get("model_info")
+        if isinstance(mi, dict):
+            for k, v in mi.items():
+                if str(k).endswith(".context_length"):
+                    val = _coerce_optional_int(v, 256)
+                    if val is not None:
+                        return val
+    except Exception:
+        return None
+    return None
+
+
+def probe_provider_models(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout_sec: int = 20,
+    extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
+) -> dict[str, Any]:
+    """Zero-token probe: fetch GET /models and extract all available model metadata."""
+    t0 = time.perf_counter()
+    data = _http_request_json(
+        base_url,
+        api_key,
+        "/models",
+        method="GET",
+        timeout_sec=timeout_sec,
+        extra_headers=extra_headers,
+    )
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+
+    if isinstance(data, list):
+        raw_models = data
+    elif isinstance(data, dict):
+        raw_models = data.get("data") if isinstance(data.get("data"), list) else (
+            data.get("models") if isinstance(data.get("models"), list) else []
+        )
+    else:
+        raise RuntimeError("接口 /models 返回格式不受支持")
+
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for entry in raw_models:
+        if isinstance(entry, str):
+            entry = {"id": entry}
+        if not isinstance(entry, dict):
+            continue
+        mid = str(entry.get("id") or entry.get("name") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        meta = _extract_model_metadata({**entry, "id": mid})
+        if meta["params"]["context_window"] is None and _is_loopback_url(base_url):
+            ollama_ctx = _try_ollama_context(base_url, mid, timeout_sec)
+            if ollama_ctx is not None:
+                meta["params"]["context_window"] = ollama_ctx
+                meta["params"]["probe_source"] = "api_metadata"
+                meta["has_metadata"] = True
+        items.append(meta)
+
+    items.sort(key=lambda x: x["id"])
+    return {
+        "ok": True,
+        "base_url": _validate_base_url(base_url),
+        "latency_ms": latency_ms,
+        "count": len(items),
+        "models": items,
+    }
+
+
+def _enrich_single_model_detail(
+    base_url: str,
+    api_key: str,
+    model_id: str,
+    params: dict[str, Any],
+    *,
+    timeout_sec: int,
+    extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
+) -> dict[str, Any]:
+    """Try GET /models/{model_id} to pick up per-model metadata if the gateway exposes it."""
+    quoted = urllib.parse.quote(model_id, safe="")
+    try:
+        detail = _http_request_json(
+            base_url,
+            api_key,
+            f"/models/{quoted}",
+            method="GET",
+            timeout_sec=min(8, timeout_sec),
+            extra_headers=extra_headers,
+        )
+    except Exception:
+        return params
+    if not isinstance(detail, dict):
+        return params
+    extracted = _extract_model_metadata({**detail, "id": model_id})["params"]
+    merged = dict(params)
+    for key in ("context_window", "max_tokens", "owned_by"):
+        if merged.get(key) in (None, "") and extracted.get(key) not in (None, ""):
+            merged[key] = extracted[key]
+    return merged
+
+
+def probe_model_capabilities(
+    base_url: str,
+    api_key: str,
+    model_id: str,
+    *,
+    timeout_sec: int = 25,
+    extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
+    test_json_mode: bool = True,
+    seed_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Active low-token probe to verify key access and detect compatible request parameters."""
+    base_params = normalize_model_params(seed_params or {}).to_dict()
+    base_params = _enrich_single_model_detail(
+        base_url,
+        api_key,
+        model_id,
+        base_params,
+        timeout_sec=timeout_sec,
+        extra_headers=extra_headers,
+    )
+
+    tokens_field = base_params.get("max_tokens_field") or "max_tokens"
+    supports_temp = bool(base_params.get("supports_temperature", True))
+    supports_reasoning = bool(base_params.get("supports_reasoning", False))
+    supports_json = base_params.get("supports_json_mode")
+
+    probe_messages = [{"role": "user", "content": "Reply with OK."}]
+    served_model = model_id
+    usage: dict[str, Any] = {}
+    latency_ms = 0
+    last_err = ""
+    succeeded = False
+
+    for _attempt in range(3):
+        body: dict[str, Any] = {
+            "model": model_id,
+            "messages": probe_messages,
+            tokens_field: 16,
+        }
+        if supports_temp:
+            body["temperature"] = 0.2
+        t0 = time.perf_counter()
+        try:
+            resp = _http_request_json(
+                base_url,
+                api_key,
+                "/chat/completions",
+                method="POST",
+                payload=body,
+                timeout_sec=timeout_sec,
+                extra_headers=extra_headers,
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if not isinstance(resp, dict) or not (resp.get("choices") or []):
+                raise RuntimeError("响应缺少 choices")
+            served_model = str(resp.get("model") or model_id)
+            usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+            msg = resp["choices"][0].get("message") or {}
+            content_raw = msg.get("content") or ""
+            if isinstance(content_raw, list):
+                content_raw = "".join(str(p.get("text", "")) for p in content_raw if isinstance(p, dict))
+            if msg.get("reasoning_content") or re.search(r"<think>", str(content_raw), re.IGNORECASE):
+                supports_reasoning = True
+            succeeded = True
+            break
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            last_err = str(exc)
+            low = last_err.lower()
+            retried = False
+            if "http 400" in low or "invalid_request" in low or "unsupported" in low:
+                if tokens_field == "max_tokens" and "max_completion_tokens" in low:
+                    tokens_field = "max_completion_tokens"
+                    retried = True
+                if supports_temp and "temperature" in low and (
+                    "unsupported" in low or "not supported" in low or "only" in low or "default" in low
+                ):
+                    supports_temp = False
+                    retried = True
+            if not retried:
+                break
+
+    if not succeeded:
+        return {
+            "id": model_id,
+            "ok": False,
+            "latency_ms": latency_ms,
+            "error": last_err,
+            "params": base_params,
+        }
+
+    if test_json_mode:
+        jbody: dict[str, Any] = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": 'Return JSON {"ok": true}'}],
+            tokens_field: 24,
+            "response_format": {"type": "json_object"},
+        }
+        if supports_temp:
+            jbody["temperature"] = 0.0
+        try:
+            jresp = _http_request_json(
+                base_url,
+                api_key,
+                "/chat/completions",
+                method="POST",
+                payload=jbody,
+                timeout_sec=min(15, timeout_sec),
+                extra_headers=extra_headers,
+            )
+            supports_json = bool(isinstance(jresp, dict) and (jresp.get("choices") or []))
+        except Exception:
+            supports_json = False
+
+    final_params = ModelParams(
+        context_window=_coerce_optional_int(base_params.get("context_window"), 256),
+        max_tokens=_coerce_optional_int(base_params.get("max_tokens"), 16) or 4096,
+        max_tokens_field=tokens_field,
+        temperature=(base_params.get("temperature") if base_params.get("temperature") is not None else 0.2)
+        if supports_temp
+        else None,
+        top_p=_coerce_optional_float(base_params.get("top_p"), 0.0, 1.0),
+        supports_temperature=supports_temp,
+        supports_json_mode=supports_json,
+        supports_reasoning=supports_reasoning,
+        reasoning_effort=str(base_params.get("reasoning_effort") or ""),
+        owned_by=str(base_params.get("owned_by") or ""),
+        probe_source="live_probe",
+        probed_at=_now_iso_utc(),
+    ).to_dict()
+
+    return {
+        "id": model_id,
+        "ok": True,
+        "served_model": served_model,
+        "latency_ms": latency_ms,
+        "usage": usage,
+        "params": final_params,
+    }
+
+
+def probe_models_batch(
+    base_url: str,
+    api_key: str,
+    model_ids: list[str],
+    *,
+    timeout_sec: int = 25,
+    extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
+    test_json_mode: bool = True,
+    seed_map: dict[str, dict[str, Any]] | None = None,
+    max_workers: int = 4,
+) -> list[dict[str, Any]]:
+    clean_ids: list[str] = []
+    seen: set[str] = set()
+    for mid in model_ids:
+        s = str(mid).strip()
+        if s and s not in seen:
+            seen.add(s)
+            clean_ids.append(s)
+    if not clean_ids:
+        return []
+    workers = max(1, min(4, max_workers, len(clean_ids)))
+    results_map: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        fut_map = {
+            pool.submit(
+                probe_model_capabilities,
+                base_url,
+                api_key,
+                mid,
+                timeout_sec=timeout_sec,
+                extra_headers=extra_headers,
+                test_json_mode=test_json_mode,
+                seed_params=(seed_map or {}).get(mid),
+            ): mid
+            for mid in clean_ids
+        }
+        for fut in concurrent.futures.as_completed(fut_map):
+            mid = fut_map[fut]
+            try:
+                results_map[mid] = fut.result()
+            except Exception as exc:
+                results_map[mid] = {"id": mid, "ok": False, "error": str(exc), "params": {}}
+    return [results_map[mid] for mid in clean_ids]
+
+
+def test_model_connection(
+    base_url: str,
+    api_key: str,
+    model_id: str,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout_sec: int = 30,
+    extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
+    prompt: str = "Reply with OK and nothing else.",
+) -> dict[str, Any]:
+    mp = normalize_model_params(params or {})
+    body = _build_chat_payload(
+        model_id,
+        [{"role": "user", "content": prompt}],
+        params=mp,
+        max_tokens=min(64, mp.max_tokens) if mp.max_tokens else 64,
+    )
+    t0 = time.perf_counter()
+    resp = _http_request_json(
+        base_url,
+        api_key,
+        "/chat/completions",
+        method="POST",
+        payload=body,
+        timeout_sec=timeout_sec,
+        extra_headers=extra_headers,
+    )
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    if not isinstance(resp, dict) or not (resp.get("choices") or []):
+        raise RuntimeError(f"模型响应缺少 choices: {json.dumps(resp, ensure_ascii=False)[:300]}")
+    msg = resp["choices"][0].get("message") or {}
+    content = msg.get("content") or ""
+    if isinstance(content, list):
+        content = "\n".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    return {
+        "ok": True,
+        "requested_model": model_id,
+        "served_model": resp.get("model") or model_id,
+        "latency_ms": latency_ms,
+        "content": str(content).strip(),
+        "reasoning_content": str(msg.get("reasoning_content") or "").strip(),
+        "finish_reason": resp["choices"][0].get("finish_reason"),
+        "usage": resp.get("usage") or {},
+        "request_params": {k: v for k, v in body.items() if k != "messages"},
+    }
+
+
 def list_models(cfg: WorkerConfig) -> dict[str, Any]:
     data = http_json(cfg, "/models", method="GET")
     raw_models = data.get("data") or []
@@ -484,25 +1274,30 @@ def list_models(cfg: WorkerConfig) -> dict[str, Any]:
         {"tier": key, "label": label, "models": list(models)}
         for key, label, models in cfg.model_tiers
     ]
+    params_map = {mid: mp.to_dict() for mid, mp in cfg.model_params}
     if cfg.allowed_models:
         raw_set = set(all_ids)
         visible_ids = [m for m in cfg.allowed_models if m in raw_set]
         return {
+            "provider": cfg.provider_id,
             "base_url": cfg.base_url,
             "default_model": cfg.default_model,
             "allowed_models": list(cfg.allowed_models),
             "tiers": tiers,
             "model_tier_labels": {m: tier_map[m] for m in visible_ids if m in tier_map},
+            "model_params": {m: params_map[m] for m in visible_ids if m in params_map},
             "count": len(visible_ids),
             "models": visible_ids,
             "unavailable_allowed_models": [m for m in cfg.allowed_models if m not in raw_set],
             "filtered_out_count": len([m for m in all_ids if m not in cfg.allowed_models]),
         }
     return {
+        "provider": cfg.provider_id,
         "base_url": cfg.base_url,
         "default_model": cfg.default_model,
         "tiers": tiers,
         "model_tier_labels": {m: tier_map[m] for m in all_ids if m in tier_map},
+        "model_params": {m: params_map[m] for m in all_ids if m in params_map},
         "count": len(all_ids),
         "models": all_ids,
     }
@@ -1154,6 +1949,7 @@ MCP_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
                 "base_url": {"type": "string", "description": "可选，覆盖网关 base_url"},
             },
         },
@@ -1227,24 +2023,25 @@ MCP_TOOLS = [
 
 def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "worker_list_models":
-        cfg = resolve_config(base_url=args.get("base_url"))
+        cfg = resolve_config(provider=args.get("provider"), base_url=args.get("base_url"), require_model=False)
         return list_models(cfg)
 
     if name == "worker_ask":
-        cfg = resolve_config(model=args.get("model"))
+        cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
         messages = []
         if args.get("system"):
             messages.append({"role": "system", "content": str(args["system"])})
         messages.append({"role": "user", "content": str(args["prompt"])})
+        temp_arg = float(args["temperature"]) if args.get("temperature") is not None else None
         return chat_completion(
             cfg,
             messages,
             model=args.get("model"),
-            temperature=float(args.get("temperature", 0.2)),
+            temperature=temp_arg,
         )
 
     if name == "worker_audit":
-        cfg = resolve_config(model=args.get("model"))
+        cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
         return run_audit(
             cfg,
             files=[str(x) for x in (args.get("files") or [])],
@@ -1258,7 +2055,7 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
         )
 
     if name == "worker_compile_loop":
-        cfg = resolve_config(model=args.get("model"))
+        cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
         return run_compile_loop(
             cfg,
             workdir=str(args["workdir"]),
@@ -1370,6 +2167,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="父模型–子模型调度桥：把轻/中等任务派给外部子模型（CLI + MCP）",
     )
     ap.add_argument("--mcp", action="store_true", help="以 MCP stdio 服务器模式运行")
+    ap.add_argument("--provider", help="选择配置中的提供商 ID（默认使用 active_provider）")
     ap.add_argument(
         "--model",
         help="覆盖默认子模型 ID（须在网关可用列表内）",
@@ -1383,10 +2181,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("models", help="列出当前网关可用模型与默认配置")
 
+    prb = sub.add_parser("probe", help="探测网关可用模型及对应参数（可选深度实测）")
+    prb.add_argument("--deep", action="store_true", help="发送极短探针请求实测模型参数兼容性与延迟")
+    prb.add_argument("--model", dest="probe_models", action="append", help="深度探测指定模型 ID（可重复）")
+    prb.add_argument("--no-json-test", action="store_true", help="深度探测时跳过 json_object 模式测试")
+
+    ui = sub.add_parser("ui", help="启动本地 Web 可视化配置界面（提供商、模型参数与一键探测）")
+    ui.add_argument("--port", type=int, default=0, help="监听端口（默认 0 自动分配空闲端口）")
+    ui.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    ui.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    ui.add_argument("--config", dest="config_path", help="指定要编辑的配置文件路径")
+
     ask = sub.add_parser("ask", help="向子模型派发单轮问答/分析任务")
     ask.add_argument("prompt", nargs="?", help="任务提示词（省略时传 - 从 stdin 读取）")
     ask.add_argument("--system", help="可选系统指令")
-    ask.add_argument("--temperature", type=float, default=0.2)
+    ask.add_argument("--temperature", type=float, default=None)
     ask.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID")
 
     aud = sub.add_parser("audit", help="并发派发静态审计初筛")
@@ -1441,17 +2250,55 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
 
+        if args.cmd == "ui":
+            try:
+                import llm_worker_ui
+            except ImportError as exc:
+                raise RuntimeError(f"找不到 llm_worker_ui.py（需与 llm_worker.py 同目录）: {exc}") from exc
+            return llm_worker_ui.run_ui_server(
+                host=args.host,
+                port=args.port,
+                open_browser=not args.no_browser,
+                config_path=args.config_path,
+            )
+
         effective_model = getattr(args, "sub_model", None) or args.model
         cfg = resolve_config(
+            provider=args.provider,
             model=effective_model,
             base_url=args.base_url,
             api_key=args.api_key,
             key_file=args.key_file,
             timeout_sec=args.timeout,
+            require_model=args.cmd not in ("models", "probe"),
         )
 
         if args.cmd == "models":
             print(json.dumps(list_models(cfg), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.cmd == "probe":
+            discovered = probe_provider_models(
+                cfg.base_url,
+                cfg.api_key,
+                timeout_sec=min(cfg.timeout_sec, 30),
+                extra_headers=cfg.extra_headers,
+            )
+            if args.deep:
+                seed_map = {m["id"]: m["params"] for m in discovered["models"]}
+                target_ids = args.probe_models or (
+                    [cfg.default_model] if cfg.default_model else [m["id"] for m in discovered["models"][:5]]
+                )
+                discovered["deep_probe"] = probe_models_batch(
+                    cfg.base_url,
+                    cfg.api_key,
+                    target_ids,
+                    timeout_sec=min(cfg.timeout_sec, 30),
+                    extra_headers=cfg.extra_headers,
+                    test_json_mode=not args.no_json_test,
+                    seed_map=seed_map,
+                )
+            print(json.dumps(discovered, ensure_ascii=False, indent=2))
             return 0
 
         if args.cmd == "ask":

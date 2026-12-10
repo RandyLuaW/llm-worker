@@ -1,7 +1,7 @@
 ---
 name: llm-worker
 description: >-
-  主从多模型调度桥：父模型负责规划、定契约与验收合并，按任务难度把审计初筛、编译修错、样板生成派给 OpenAI 兼容网关上的低成本子模型（分低价中等能力 / 中价中等能力两档，具体模型 ID 由使用者配置），高难度任务严禁下放。当用户要求“派给便宜模型做审计或修编译”、“主从协作”、“换用某个子模型跑任务”时使用。
+  主从多模型调度桥：父模型负责规划、定契约与验收合并，按任务难度把审计初筛、编译修错、样板生成派给 OpenAI 兼容网关上的低成本子模型（分低价中等能力 / 中价中等能力两档，具体模型 ID 由使用者配置），高难度任务严禁下放。当用户要求“派给便宜模型做审计或修编译”、“主从协作”、“换用某个子模型跑任务”或“打开配置界面探测可用模型”时使用。
 ---
 
 # llm-worker
@@ -43,7 +43,9 @@ MCP 工具：`worker_list_models` / `worker_ask` / `worker_audit` / `worker_work
 命令行（`<LOW_COST_MODEL>` / `<MID_COST_MODEL>` 换成你配置里的真实模型 ID）：
 
 ```bash
+python llm_worker.py ui
 python llm_worker.py models
+python llm_worker.py probe --deep --model <LOW_COST_MODEL>
 python llm_worker.py audit src/ --ext .py --output audit_report.md
 python llm_worker.py ask --model <MID_COST_MODEL> "为以下接口生成单元测试草稿"
 python llm_worker.py worktree create --repo <repo> --name fix-123
@@ -63,5 +65,6 @@ python llm_worker.py worktree diff --repo <repo> --name fix-123
 
 `base_url`、密钥、`default_model` 三项在仓库内 `config.json` 中都留空，必须由使用者提供：
 
-- 环境变量：`LLM_WORKER_BASE_URL` / `LLM_WORKER_API_KEY`（或 `LLM_WORKER_KEY_FILE`）/ `LLM_WORKER_MODEL`
+- 可视化界面：`python llm_worker.py ui`（支持多提供商、探测 Key 可用模型与参数并一键自动填入，默认写入 `~/.config/llm-worker/config.json`）
+- 环境变量：`LLM_WORKER_PROVIDER` / `LLM_WORKER_BASE_URL` / `LLM_WORKER_API_KEY`（或 `LLM_WORKER_KEY_FILE`）/ `LLM_WORKER_MODEL`
 - 或用户配置文件 `~/.config/llm-worker/config.json`（路径可用 `LLM_WORKER_CONFIG` 覆盖）

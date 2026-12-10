@@ -1,25 +1,35 @@
 {
-  "base_url": "",
-  "default_model": "",
-  "allowed_models": [],
-  "model_tiers": {
-    "low_cost_medium_capability": {
-      "label": "低价 · 中等能力",
-      "models": []
-    },
-    "mid_cost_medium_capability": {
-      "label": "中价 · 中等能力",
-      "models": []
-    },
-    "high_cost_strong_capability": {
-      "label": "高价 · 强能力（默认不下放）",
-      "models": []
+  "schema_version": 2,
+  "active_provider": "default",
+  "providers": {
+    "default": {
+      "name": "默认提供商",
+      "api_type": "openai_compat",
+      "base_url": "",
+      "api_key": "",
+      "api_key_file": "",
+      "api_key_env": "LLM_WORKER_API_KEY",
+      "default_model": "",
+      "allowed_models": [],
+      "model_tiers": {
+        "low_cost_medium_capability": {
+          "label": "低价 · 中等能力",
+          "models": []
+        },
+        "mid_cost_medium_capability": {
+          "label": "中价 · 中等能力",
+          "models": []
+        },
+        "high_cost_strong_capability": {
+          "label": "高价 · 强能力（默认不下放）",
+          "models": []
+        }
+      },
+      "timeout_sec": 120,
+      "max_concurrency": 3,
+      "max_file_bytes": 160000,
+      "extra_headers": {},
+      "models": {}
     }
-  },
-  "api_key": "",
-  "api_key_file": "",
-  "api_key_env": "LLM_WORKER_API_KEY",
-  "timeout_sec": 120,
-  "max_concurrency": 3,
-  "max_file_bytes": 160000
+  }
 }
