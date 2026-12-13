@@ -389,10 +389,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="grid-2" style="margin-top:12px">
+      <div class="grid-3" style="margin-top:12px">
         <div class="field">
           <label>单文件审计字节上限 (max_file_bytes)</label>
           <input id="pMaxBytes" type="number" min="4096" step="4096" />
+        </div>
+        <div class="field">
+          <label>MCP 回传字符预算 (≈1500 Token)</label>
+          <input id="pMaxMcpChars" type="number" min="1000" max="32000" step="500" />
         </div>
         <div class="field">
           <label>自定义请求头 (extra_headers，JSON 对象)</label>
@@ -412,6 +416,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <button id="probeParamsBtn">深度探测选中模型参数</button>
         <button id="autoFillBtn" class="success">自动填入选中模型与参数</button>
         <label class="chk-label"><input id="chkJsonTest" type="checkbox" checked /> 深度探测含 JSON 模式</label>
+        <label class="chk-label"><input id="chkToolTest" type="checkbox" checked /> 深度探测含 Tool Calling</label>
         <label class="chk-label"><input id="chkSyncAllowed" type="checkbox" /> 填入时同步白名单</label>
         <label class="chk-label"><input id="chkSetDefault" type="checkbox" checked /> 默认模型为空时自动填入</label>
       </div>
@@ -632,6 +637,7 @@ function renderProviderForm() {
   $("pTimeout").value = p.timeout_sec || 120;
   $("pConcurrency").value = p.max_concurrency || 3;
   $("pMaxBytes").value = p.max_file_bytes || 160000;
+  $("pMaxMcpChars").value = p.max_mcp_response_chars || 4500;
   $("pExtraHeaders").value = JSON.stringify(p.extra_headers || {});
   $("pAllowedModels").value = (p.allowed_models || []).join("\n");
 
@@ -669,6 +675,8 @@ function renderProbeTable() {
     caps.push(pr.supports_temperature === false ? '<span class="badge warn">禁温度</span>' : '<span class="badge">温度</span>');
     if (pr.supports_json_mode === true) caps.push('<span class="badge ok">JSON</span>');
     else if (pr.supports_json_mode === false) caps.push('<span class="badge">无JSON</span>');
+    if (pr.supports_tool_calling === true) caps.push('<span class="badge ok">Tools</span>');
+    else if (pr.supports_tool_calling === false) caps.push('<span class="badge">无Tools</span>');
     if (pr.supports_reasoning) caps.push('<span class="badge info">推理</span>');
 
     const srcMap = { live_probe: "实测探测", api_metadata: "API元数据", default: "默认" };
@@ -728,6 +736,7 @@ function renderModelsTable() {
       <td style="white-space:nowrap">
         <label class="chk-label"><input type="checkbox" class="m-stemp" ${mp.supports_temperature !== false ? "checked" : ""} />温度</label>
         <label class="chk-label"><input type="checkbox" class="m-sjson" ${mp.supports_json_mode === true ? "checked" : ""} />JSON</label>
+        <label class="chk-label"><input type="checkbox" class="m-stool" ${mp.supports_tool_calling === true ? "checked" : ""} />Tools</label>
         <label class="chk-label"><input type="checkbox" class="m-sreas" ${mp.supports_reasoning ? "checked" : ""} />推理</label>
       </td>
       <td><select class="inline-select m-tier">${tierOptsHtml}</select></td>
@@ -753,6 +762,7 @@ function renderModelsTable() {
       setDirty(true);
     };
     tr.querySelector(".m-sjson").onchange = (e) => { mp.supports_json_mode = e.target.checked; setDirty(true); };
+    tr.querySelector(".m-stool").onchange = (e) => { mp.supports_tool_calling = e.target.checked; setDirty(true); };
     tr.querySelector(".m-sreas").onchange = (e) => { mp.supports_reasoning = e.target.checked; setDirty(true); };
     tr.querySelector(".m-tier").onchange = (e) => { setTierOfModel(p, mid, e.target.value); setDirty(true); };
     tr.querySelector(".m-def").onclick = () => { p.default_model = mid; setDirty(true); renderAll(); };
@@ -843,6 +853,7 @@ function bindFormInputs() {
   bind("pTimeout", (p, v) => { p.timeout_sec = Math.max(1, Number(v) || 120); });
   bind("pConcurrency", (p, v) => { p.max_concurrency = Math.max(1, Math.min(8, Number(v) || 3)); });
   bind("pMaxBytes", (p, v) => { p.max_file_bytes = Math.max(4096, Number(v) || 160000); });
+  bind("pMaxMcpChars", (p, v) => { p.max_mcp_response_chars = Math.max(1000, Math.min(32000, Number(v) || 4500)); });
   $("pExtraHeaders").addEventListener("change", () => {
     const p = curProvider();
     if (!p) return;
@@ -908,7 +919,7 @@ $("addProvBtn").onclick = () => {
       mid_cost_medium_capability: { label: "中价 · 中等能力", models: [] },
       high_cost_strong_capability: { label: "高价 · 强能力（默认不下放）", models: [] },
     },
-    timeout_sec: 120, max_concurrency: 3, max_file_bytes: 160000, extra_headers: {}, models: {},
+    timeout_sec: 120, max_concurrency: 3, max_file_bytes: 160000, max_mcp_response_chars: 4500, extra_headers: {}, models: {},
   };
   state.selectedPid = pid;
   state.probed = [];
@@ -999,6 +1010,7 @@ $("probeParamsBtn").onclick = async () => {
         provider: p,
         model_ids: chosen.map((c) => c.id),
         test_json_mode: $("chkJsonTest").checked,
+        test_tool_calling: $("chkToolTest").checked,
         seed_map,
       },
     });
@@ -1083,7 +1095,7 @@ $("addModelBtn").onclick = () => {
     p.models[mid] = {
       context_window: null, max_tokens: 4096, max_tokens_field: "max_tokens",
       temperature: 0.2, top_p: null, supports_temperature: true,
-      supports_json_mode: null, supports_reasoning: false, reasoning_effort: "",
+      supports_json_mode: null, supports_tool_calling: null, supports_reasoning: false, reasoning_effort: "",
       owned_by: "", probe_source: "manual", probed_at: "",
     };
   }
@@ -1263,6 +1275,7 @@ def create_ui_server(
                         timeout_sec=min(int(draft.get("timeout_sec") or 25), 35),
                         extra_headers=draft.get("extra_headers") or {},
                         test_json_mode=bool(body.get("test_json_mode", True)),
+                        test_tool_calling=bool(body.get("test_tool_calling", True)),
                         seed_map=body.get("seed_map") if isinstance(body.get("seed_map"), dict) else None,
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True, "results": results})

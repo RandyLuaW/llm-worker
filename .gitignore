@@ -12,3 +12,4 @@ secrets/
 .audit/
 开发存档/
 audit_report.*
+.llm-worker/

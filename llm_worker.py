@@ -83,6 +83,7 @@ class ModelParams:
     top_p: float | None = None
     supports_temperature: bool = True
     supports_json_mode: bool | None = None
+    supports_tool_calling: bool | None = None
     supports_reasoning: bool = False
     reasoning_effort: str = ""
     owned_by: str = ""
@@ -98,6 +99,7 @@ class ModelParams:
             "top_p": self.top_p,
             "supports_temperature": self.supports_temperature,
             "supports_json_mode": self.supports_json_mode,
+            "supports_tool_calling": self.supports_tool_calling,
             "supports_reasoning": self.supports_reasoning,
             "reasoning_effort": self.reasoning_effort,
             "owned_by": self.owned_by,
@@ -120,6 +122,7 @@ class WorkerConfig:
     provider_name: str = ""
     extra_headers: tuple[tuple[str, str], ...] = ()
     model_params: tuple[tuple[str, ModelParams], ...] = ()
+    max_mcp_response_chars: int = 4500
 
     def get_model_params(self, model_id: str) -> ModelParams | None:
         for mid, mp in self.model_params:
@@ -191,6 +194,7 @@ def normalize_model_params(raw: Any) -> ModelParams:
         field = "max_tokens"
     sup_temp = raw.get("supports_temperature")
     sup_json = raw.get("supports_json_mode")
+    sup_tools = raw.get("supports_tool_calling")
     sup_reason = raw.get("supports_reasoning")
     return ModelParams(
         context_window=_coerce_optional_int(raw.get("context_window"), 256),
@@ -200,6 +204,7 @@ def normalize_model_params(raw: Any) -> ModelParams:
         top_p=_coerce_optional_float(raw.get("top_p"), 0.0, 1.0),
         supports_temperature=True if sup_temp is None else bool(sup_temp),
         supports_json_mode=None if sup_json is None else bool(sup_json),
+        supports_tool_calling=None if sup_tools is None else bool(sup_tools),
         supports_reasoning=bool(sup_reason) if sup_reason is not None else False,
         reasoning_effort=str(raw.get("reasoning_effort") or "").strip(),
         owned_by=str(raw.get("owned_by") or "").strip(),
@@ -288,6 +293,8 @@ def normalize_provider_config(pid: str, raw: dict[str, Any]) -> dict[str, Any]:
     conc_val = _coerce_optional_int(raw.get("max_concurrency"), 1) or 3
     conc_val = max(1, min(8, conc_val))
     max_bytes_val = _coerce_optional_int(raw.get("max_file_bytes"), 4096) or 160000
+    max_mcp_chars = _coerce_optional_int(raw.get("max_mcp_response_chars"), 1000) or 4500
+    max_mcp_chars = max(1000, min(32000, max_mcp_chars))
     return {
         "name": str(raw.get("name") or pid).strip() or pid,
         "api_type": str(raw.get("api_type") or "openai_compat").strip() or "openai_compat",
@@ -301,6 +308,7 @@ def normalize_provider_config(pid: str, raw: dict[str, Any]) -> dict[str, Any]:
         "timeout_sec": timeout_val,
         "max_concurrency": conc_val,
         "max_file_bytes": max_bytes_val,
+        "max_mcp_response_chars": max_mcp_chars,
         "extra_headers": _normalize_extra_headers(raw.get("extra_headers")),
         "models": _normalize_models_map(raw.get("models")),
     }
@@ -525,6 +533,8 @@ def resolve_config(
 
     max_conc = max(1, min(8, int(merged.get("max_concurrency") or 3)))
     max_bytes = max(4096, int(merged.get("max_file_bytes") or 160000))
+    raw_mcp_chars = os.environ.get("LLM_WORKER_MAX_MCP_CHARS") or merged.get("max_mcp_response_chars") or 4500
+    max_mcp_chars = max(1000, min(32000, int(raw_mcp_chars)))
 
     resolved_key = resolve_provider_api_key(
         api_key=api_key,
@@ -554,6 +564,7 @@ def resolve_config(
         provider_name=str(merged.get("name") or active_pid),
         extra_headers=tuple(merged_headers.items()),
         model_params=model_params_tuple,
+        max_mcp_response_chars=max_mcp_chars,
     )
 
 
@@ -648,12 +659,14 @@ def http_json(
 
 def _build_chat_payload(
     model_id: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     params: ModelParams | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
     response_format: dict[str, Any] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model_id,
@@ -688,16 +701,22 @@ def _build_chat_payload(
         body["reasoning_effort"] = params.reasoning_effort
     if response_format is not None:
         body["response_format"] = response_format
+    if tools:
+        body["tools"] = tools
+        if tool_choice is not None:
+            body["tool_choice"] = tool_choice
     return body
 
 
 def chat_completion(
     cfg: WorkerConfig,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     model: str | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
 ) -> dict[str, Any]:
     use_model = (model or cfg.default_model).strip()
     _enforce_allowed_model(use_model, cfg.allowed_models)
@@ -708,6 +727,8 @@ def chat_completion(
         params=mp,
         temperature=temperature,
         max_tokens=max_tokens,
+        tools=tools,
+        tool_choice=tool_choice,
     )
     resp = http_json(cfg, "/chat/completions", method="POST", payload=body)
     choices = resp.get("choices") or []
@@ -720,7 +741,9 @@ def chat_completion(
             str(part.get("text", "")) for part in content if isinstance(part, dict)
         )
     content_str = (content or "").strip()
-    return {
+    raw_tcs = msg.get("tool_calls")
+    tool_calls = raw_tcs if isinstance(raw_tcs, list) else []
+    out: dict[str, Any] = {
         "requested_model": use_model,
         "served_model": resp.get("model") or use_model,
         "content": content_str,
@@ -728,6 +751,9 @@ def chat_completion(
         "finish_reason": choices[0].get("finish_reason"),
         "usage": resp.get("usage") or {},
     }
+    if tool_calls:
+        out["tool_calls"] = tool_calls
+    return out
 
 
 def extract_json_payload(text: str) -> Any:
@@ -878,6 +904,14 @@ def _extract_model_metadata(raw_item: dict[str, Any]) -> dict[str, Any]:
     elif "json_mode" in capabilities:
         supports_json = bool(capabilities.get("json_mode"))
 
+    supports_tools: bool | None = None
+    if sp_set:
+        supports_tools = ("tools" in sp_set or "tool_choice" in sp_set or "functions" in sp_set)
+    elif "tools" in capabilities:
+        supports_tools = bool(capabilities.get("tools"))
+    elif "function_calling" in capabilities:
+        supports_tools = bool(capabilities.get("function_calling"))
+
     supports_reasoning = False
     if sp_set and ("reasoning" in sp_set or "include_reasoning" in sp_set or "reasoning_effort" in sp_set):
         supports_reasoning = True
@@ -897,6 +931,7 @@ def _extract_model_metadata(raw_item: dict[str, Any]) -> dict[str, Any]:
         top_p=None,
         supports_temperature=supports_temp,
         supports_json_mode=supports_json,
+        supports_tool_calling=supports_tools,
         supports_reasoning=supports_reasoning,
         reasoning_effort="",
         owned_by=owned_by,
@@ -1038,6 +1073,7 @@ def probe_model_capabilities(
     timeout_sec: int = 25,
     extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
     test_json_mode: bool = True,
+    test_tool_calling: bool = True,
     seed_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Active low-token probe to verify key access and detect compatible request parameters."""
@@ -1055,6 +1091,7 @@ def probe_model_capabilities(
     supports_temp = bool(base_params.get("supports_temperature", True))
     supports_reasoning = bool(base_params.get("supports_reasoning", False))
     supports_json = base_params.get("supports_json_mode")
+    supports_tools = base_params.get("supports_tool_calling")
 
     probe_messages = [{"role": "user", "content": "Reply with OK."}]
     served_model = model_id
@@ -1144,6 +1181,43 @@ def probe_model_capabilities(
         except Exception:
             supports_json = False
 
+    if test_tool_calling:
+        tbody: dict[str, Any] = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Call the ping tool with msg='ok'."}],
+            tokens_field: 32,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ping",
+                        "description": "Echo a short ping message.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"msg": {"type": "string"}},
+                            "required": ["msg"],
+                        },
+                    },
+                }
+            ],
+            "tool_choice": "auto",
+        }
+        if supports_temp:
+            tbody["temperature"] = 0.0
+        try:
+            tresp = _http_request_json(
+                base_url,
+                api_key,
+                "/chat/completions",
+                method="POST",
+                payload=tbody,
+                timeout_sec=min(15, timeout_sec),
+                extra_headers=extra_headers,
+            )
+            supports_tools = bool(isinstance(tresp, dict) and (tresp.get("choices") or []))
+        except Exception:
+            supports_tools = False
+
     final_params = ModelParams(
         context_window=_coerce_optional_int(base_params.get("context_window"), 256),
         max_tokens=_coerce_optional_int(base_params.get("max_tokens"), 16) or 4096,
@@ -1154,6 +1228,7 @@ def probe_model_capabilities(
         top_p=_coerce_optional_float(base_params.get("top_p"), 0.0, 1.0),
         supports_temperature=supports_temp,
         supports_json_mode=supports_json,
+        supports_tool_calling=supports_tools,
         supports_reasoning=supports_reasoning,
         reasoning_effort=str(base_params.get("reasoning_effort") or ""),
         owned_by=str(base_params.get("owned_by") or ""),
@@ -1179,6 +1254,7 @@ def probe_models_batch(
     timeout_sec: int = 25,
     extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
     test_json_mode: bool = True,
+    test_tool_calling: bool = True,
     seed_map: dict[str, dict[str, Any]] | None = None,
     max_workers: int = 4,
 ) -> list[dict[str, Any]]:
@@ -1203,6 +1279,7 @@ def probe_models_batch(
                 timeout_sec=timeout_sec,
                 extra_headers=extra_headers,
                 test_json_mode=test_json_mode,
+                test_tool_calling=test_tool_calling,
                 seed_params=(seed_map or {}).get(mid),
             ): mid
             for mid in clean_ids
@@ -2018,6 +2095,36 @@ MCP_TOOLS = [
             "required": ["action", "repo", "name"],
         },
     },
+    {
+        "name": "dispatch_subproject_task",
+        "description": "派发受控自治子代理任务：自动隔离 worktree，在内部完成『自主只读探索 -> 白名单精确改码 -> 验收命令循环修复』多步闭环，全量 diff/日志落盘至 .llm-worker/runs/，只向父模型返回 <=1500 Token 精简交接摘要。高难度架构重构或高风险代码严禁下放。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "清晰的任务契约、接口约束与验收标准"},
+                "repo": {"type": "string", "description": "主 Git 仓库根目录（默认自动创建隔离 .worktrees/<name>）"},
+                "workdir": {"type": "string", "description": "可选，已有隔离工作目录（传此项时不自动新建 worktree）"},
+                "allowed_files": {"type": "array", "items": {"type": "string"}, "description": "允许写入的精确相对路径白名单"},
+                "allowed_globs": {"type": "array", "items": {"type": "string"}, "description": "允许写入的相对通配符白名单（如 ['src/foo/*.py', 'tests/test_*.py']）"},
+                "check_cmd": {"type": "string", "description": "确定性验收命令（如 pytest / npm test）"},
+                "model": {"type": "string", "description": "可选主执行子模型 ID（默认 default_model）"},
+                "fallback_model": {"type": "string", "description": "可选同级/中价备援模型 ID，首模型受阻时自动升档一次（禁高价档）"},
+                "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
+                "max_steps": {"type": "integer", "description": "最大自治步数（1..24，默认 14）"},
+                "max_tokens_budget": {"type": "integer", "description": "子代理单任务 Token 上限（默认 120000）"},
+                "wall_timeout_sec": {"type": "integer", "description": "子代理墙钟超时秒数（默认 300）"},
+                "auto_worktree": {"type": "boolean", "description": "传 repo 时是否自动创建隔离 worktree（写任务默认 true）"},
+                "worktree_name": {"type": "string", "description": "可选自定义 worktree 名称"},
+                "base_ref": {"type": "string", "description": "创建 worktree 时的基准提交/分支，默认 HEAD"},
+                "protocol": {"type": "string", "enum": ["auto", "tools", "json"], "description": "子代理工具协议（默认 auto：支持原生 tools 则用之，400 自动回退 JSON 动作模式）"},
+                "baseline_check": {"type": "boolean", "description": "是否首步前跑基线 check_cmd（默认 true）"},
+                "dry_run": {"type": "boolean", "description": "若为 true，只校验写盘不真正落盘"},
+                "read_only": {"type": "boolean", "description": "若为 true，以纯只读探索子代理运行（无需写白名单）"},
+                "max_response_chars": {"type": "integer", "description": "可选，覆盖 MCP 回传字符预算上限（默认 4500）"},
+            },
+            "required": ["task"],
+        },
+    },
 ]
 
 
@@ -2077,6 +2184,31 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             force=bool(args.get("force", False)),
         )
 
+    if name == "dispatch_subproject_task":
+        import llm_worker_agent
+        cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
+        return llm_worker_agent.dispatch_subproject_task(
+            cfg,
+            task=str(args["task"]),
+            workdir=args.get("workdir"),
+            repo=args.get("repo"),
+            allowed_files=[str(x) for x in (args.get("allowed_files") or [])],
+            allowed_globs=[str(x) for x in (args.get("allowed_globs") or [])],
+            check_cmd=args.get("check_cmd"),
+            model=args.get("model"),
+            fallback_model=args.get("fallback_model"),
+            max_steps=int(args.get("max_steps", 14)),
+            max_tokens_budget=int(args.get("max_tokens_budget", 120000)),
+            wall_timeout_sec=int(args.get("wall_timeout_sec", 300)),
+            baseline_check=bool(args.get("baseline_check", True)),
+            dry_run=bool(args.get("dry_run", False)),
+            read_only=bool(args.get("read_only", False)),
+            auto_worktree=args.get("auto_worktree"),
+            worktree_name=args.get("worktree_name"),
+            base_ref=str(args.get("base_ref") or "HEAD"),
+            protocol=str(args.get("protocol") or "auto"),
+        )
+
     raise ValueError(f"未知工具: {name}")
 
 
@@ -2107,7 +2239,7 @@ def run_mcp_server() -> int:
                 _ok(req_id, {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "llm-worker", "version": "1.0.0"},
+                    "serverInfo": {"name": "llm-worker", "version": "2.0.0"},
                 })
             elif method == "notifications/initialized":
                 return
@@ -2120,7 +2252,24 @@ def run_mcp_server() -> int:
                 tool_args = params.get("arguments") or {}
                 try:
                     res = _dispatch_mcp_tool(str(tool_name), tool_args)
-                    text = json.dumps(res, ensure_ascii=False, indent=2)
+                    max_chars = tool_args.get("max_response_chars")
+                    if max_chars is None:
+                        try:
+                            cfg_budget = resolve_config(provider=tool_args.get("provider"), require_model=False)
+                            max_chars = cfg_budget.max_mcp_response_chars
+                        except Exception:
+                            max_chars = int(os.environ.get("LLM_WORKER_MAX_MCP_CHARS") or 4500)
+                    try:
+                        import llm_worker_agent
+                        base_dir = tool_args.get("workdir") or tool_args.get("repo") or tool_args.get("root")
+                        text = llm_worker_agent.compact_mcp_response(
+                            str(tool_name),
+                            res,
+                            max_chars=int(max_chars),
+                            artifact_base_dir=base_dir,
+                        )
+                    except ImportError:
+                        text = json.dumps(res, ensure_ascii=False, indent=2)
                     _ok(req_id, {"content": [{"type": "text", "text": text}]})
                 except Exception as exc:
                     _ok(req_id, {
@@ -2185,6 +2334,7 @@ def build_parser() -> argparse.ArgumentParser:
     prb.add_argument("--deep", action="store_true", help="发送极短探针请求实测模型参数兼容性与延迟")
     prb.add_argument("--model", dest="probe_models", action="append", help="深度探测指定模型 ID（可重复）")
     prb.add_argument("--no-json-test", action="store_true", help="深度探测时跳过 json_object 模式测试")
+    prb.add_argument("--no-tool-test", action="store_true", help="深度探测时跳过 Tool Calling 支持测试")
 
     ui = sub.add_parser("ui", help="启动本地 Web 可视化配置界面（提供商、模型参数与一键探测）")
     ui.add_argument("--port", type=int, default=0, help="监听端口（默认 0 自动分配空闲端口）")
@@ -2217,6 +2367,26 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--dry-run", action="store_true", help="只校验模型输出的补丁，不落盘")
     cl.add_argument("--no-baseline", action="store_true", help="跳过首轮前的基线 check")
     cl.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID")
+
+    ag = sub.add_parser("agent", help="派发受控自治子代理（自主只读探索 -> 白名单改码 -> 验收循环，产物落盘）")
+    ag.add_argument("--repo", help="主 Git 仓库根目录（写任务默认自动创建隔离 worktree）")
+    ag.add_argument("--workdir", help="已有隔离工作目录（传此项时不自动新建 worktree）")
+    ag.add_argument("--allow", action="append", help="允许写入的相对路径白名单（可重复）")
+    ag.add_argument("--allow-glob", action="append", help="允许写入的相对通配符白名单（可重复，如 'src/*.py'）")
+    ag.add_argument("--task", required=True, help="任务契约与验收标准")
+    ag.add_argument("--check", help="确定性验收命令（如 pytest / cmake --build）")
+    ag.add_argument("--max-steps", type=int, default=14, help="最大步数（1..24，默认 14）")
+    ag.add_argument("--max-tokens-budget", type=int, default=120000, help="Token 预算上限（默认 120000）")
+    ag.add_argument("--wall-timeout", type=int, default=300, help="墙钟超时秒数（默认 300）")
+    ag.add_argument("--fallback-model", help="可选中价备援模型 ID，受阻时自动升档一次")
+    ag.add_argument("--protocol", choices=["auto", "tools", "json"], default="auto", help="子代理工具协议")
+    ag.add_argument("--worktree-name", help="可选自定义 worktree 名称")
+    ag.add_argument("--base", default="HEAD", help="创建 worktree 时的基准提交/分支")
+    ag.add_argument("--no-worktree", action="store_true", help="传 --repo 时不自动创建 worktree")
+    ag.add_argument("--dry-run", action="store_true", help="只校验改码不真正落盘")
+    ag.add_argument("--read-only", action="store_true", help="纯只读探索模式（禁止写盘）")
+    ag.add_argument("--no-baseline", action="store_true", help="跳过首步前的基线 check")
+    ag.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID")
 
     wt = sub.add_parser("worktree", help="Git worktree 隔离辅助")
     wt.add_argument("action", choices=["create", "diff", "cleanup"])
@@ -2296,6 +2466,7 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_sec=min(cfg.timeout_sec, 30),
                     extra_headers=cfg.extra_headers,
                     test_json_mode=not args.no_json_test,
+                    test_tool_calling=not args.no_tool_test,
                     seed_map=seed_map,
                 )
             print(json.dumps(discovered, ensure_ascii=False, indent=2))
@@ -2346,6 +2517,35 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res["status"] in ("passed", "dry_run_ok") else 1
+
+        if args.cmd == "agent":
+            try:
+                import llm_worker_agent
+            except ImportError as exc:
+                raise RuntimeError(f"找不到 llm_worker_agent.py（需与 llm_worker.py 同目录）: {exc}") from exc
+            res = llm_worker_agent.dispatch_subproject_task(
+                cfg,
+                task=args.task,
+                workdir=args.workdir,
+                repo=args.repo,
+                allowed_files=args.allow or [],
+                allowed_globs=args.allow_glob or [],
+                check_cmd=args.check,
+                model=effective_model,
+                fallback_model=args.fallback_model,
+                max_steps=args.max_steps,
+                max_tokens_budget=args.max_tokens_budget,
+                wall_timeout_sec=args.wall_timeout,
+                baseline_check=not args.no_baseline,
+                dry_run=args.dry_run,
+                read_only=args.read_only,
+                auto_worktree=False if args.no_worktree else None,
+                worktree_name=args.worktree_name,
+                base_ref=args.base,
+                protocol=args.protocol,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res["status"] in ("passed", "dry_run_ok", "completed") else 1
 
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
