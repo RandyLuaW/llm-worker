@@ -12,8 +12,9 @@
   - 协议自适应：支持原生 OpenAI `tools` 调用，网关返回不支持时自动回退 JSON 动作模式；
   - 多重熔断与安全红线：`max_steps`（默认 14，上限 24）、`max_tokens_budget`、`wall_timeout_sec`、重复工具调用/连续相同报错熔断，可选单次升档至中价备援模型（严禁升档至高价档）。
 - **MCP 回传长度硬控与本地产物落盘**：
-  - 默认把所有 MCP 工具返回控制在 `4500` 字符（约 1,200~1,500 Token，可通过 `max_mcp_response_chars` / `LLM_WORKER_MAX_MCP_CHARS` 调整）以内，防止长 diff、审计明细或编译日志撑爆父模型上下文与缓存；
+  - 默认把所有 MCP 工具返回控制在 `4500` 字符（约 1,200~1,500 Token，可通过 `max_mcp_response_chars` / `LLM_WORKER_MAX_MCP_CHARS` 或单次调用的 `max_response_chars` 调整）以内，编译/测试日志采用**头尾保留截断**（兼顾 C++/MSVC 首个根因报错与尾部构建汇总）；
   - 超出预算时自动将全量产物（`result.json`、`summary.md`、`diff.patch`、`check.log`、`trace.jsonl`）落盘至 `.llm-worker/runs/<run_id>/`（自动写入 `.git/info/exclude`，不污染仓库），MCP 仅回传精简交接摘要与文件路径。
+- **单发零污染本地读盘（`worker_ask` / `ask --file`）**：支持直接传入 `files`（支持 `path:start-end` 行范围切片）与 `file_ranges`，由后台进程带 1-based 行号读取后发给子模型，父模型上下文无需读入大头文件或长日志。
 - **多提供商与模型级参数**：支持在配置中维护多个 OpenAI 兼容提供商（`providers`）并一键切换激活或通过 `--provider` 指定；支持按模型配置 `context_window`、`max_tokens`、`max_tokens_field`（`max_tokens` / `max_completion_tokens`）、`temperature`、`top_p`、`supports_temperature`、`supports_json_mode`、`supports_tool_calling`、`supports_reasoning`、`reasoning_effort`，运行时自动生效。
 - **可视化配置界面与一键探测**：运行 `python llm_worker.py ui`（或 Windows 一键脚本）打开本地 Web UI，支持多提供商管理、零 Token 探测可用模型、深度探测模型参数（含 `max_completion_tokens` 回退、温度限制、JSON 模式、Tool Calling 与推理识别）并一键自动填入。
 - **按成本 / 能力分档派单与可选硬白名单**：模型按档位编排（低价中等能力 / 中价中等能力 / 高价强能力默认不下放），代码与文档不含任何厂商模型名；`allowed_models` 仅绑定声明它的网关地址。
@@ -55,7 +56,8 @@ python llm_worker.py agent \
   --check "python -m unittest test_math_utils.py" \
   --max-steps 14
 
-# 4. 单轮问答 / 并发审计
+# 4. 单轮问答（支持后台直接读本地大文件 / 行切片，父上下文零污染）与并发审计
+python llm_worker.py ask --root ./myrepo --file "include/BigHeader.h:1-800" "列出该段定义的公开接口与虚函数"
 python llm_worker.py ask "把这段编译日志归类成根因清单"
 python llm_worker.py audit src/ --ext .py --output audit_report.md
 ```

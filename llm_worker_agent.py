@@ -130,7 +130,14 @@ def save_run_artifacts(
     return paths
 
 
-def _truncate_text(text: str, max_chars: int, *, tail_mode: bool = False) -> str:
+def _truncate_text(
+    text: str,
+    max_chars: int,
+    *,
+    tail_mode: bool = False,
+    head_ratio: float = 0.65,
+    omission_hint: str = "",
+) -> str:
     if not text or len(text) <= max_chars:
         return text
     if max_chars <= 40:
@@ -138,10 +145,14 @@ def _truncate_text(text: str, max_chars: int, *, tail_mode: bool = False) -> str
     if tail_mode:
         keep = max_chars - 24
         return f"...(已截断前部，详见日志)...\n{text[-keep:]}"
-    head = int(max_chars * 0.65)
-    tail = max_chars - head - 30
-    if tail > 40:
-        return f"{text[:head]}\n...(已截断 {len(text) - head - tail} 字符)...\n{text[-tail:]}"
+    suffix = f"，{omission_hint}" if omission_hint else ""
+    marker_reserve = 36 + len(suffix)
+    avail = max_chars - marker_reserve
+    if avail >= 80:
+        head = max(30, int(avail * head_ratio))
+        tail = max(30, avail - head)
+        omitted = max(0, len(text) - head - tail)
+        return f"{text[:head]}\n...(中间省略 {omitted} 字符{suffix})...\n{text[-tail:]}"
     return text[: max_chars - 20] + "...(已截断)"
 
 
@@ -241,7 +252,10 @@ def _compact_compile_loop_result(result: dict[str, Any], artifacts: dict[str, st
         "changed_files": result.get("changed_files") or [],
         "last_check_returncode": result.get("last_check_returncode"),
         "last_check_output_tail": _truncate_text(
-            str(result.get("last_check_output") or ""), min(1200, max_chars // 3), tail_mode=True
+            str(result.get("last_check_output") or ""),
+            min(1200, max_chars // 3),
+            head_ratio=0.4,
+            omission_hint="完整日志见 artifacts.check_log",
         ),
         "git_status_short": _truncate_text(str(result.get("git_status_short") or ""), 500),
         "total_tokens": result.get("total_tokens"),
@@ -649,9 +663,9 @@ def _build_handoff_markdown(report: dict[str, Any], diff_text: str) -> str:
         ])
     if report.get("last_check_output"):
         lines.extend([
-            "## 最后一次验收输出（尾部）",
+            "## 最后一次验收输出（头尾摘录）",
             "```",
-            _truncate_text(report["last_check_output"], 3000, tail_mode=True),
+            _truncate_text(report["last_check_output"], 3000, head_ratio=0.4, omission_hint="完整日志见 check.log"),
             "```",
             "",
         ])
@@ -944,7 +958,7 @@ def dispatch_subproject_task(
             return json.dumps({
                 "returncode": rc,
                 "passed": rc == 0,
-                "output_tail": _truncate_text(out, 4500, tail_mode=True),
+                "output_tail": _truncate_text(out, 4500, head_ratio=0.4, omission_hint="保留首错与尾部汇总"),
             }, ensure_ascii=False), None
 
         if name == "finish":
@@ -971,7 +985,7 @@ def dispatch_subproject_task(
                         return json.dumps({
                             "finish_rejected": True,
                             "reason": f"验收命令 `{clean_check_cmd}` 尚未通过（退出码 {rc}），请继续修复后再调用 finish。",
-                            "output_tail": _truncate_text(out, 3500, tail_mode=True),
+                            "output_tail": _truncate_text(out, 3500, head_ratio=0.4, omission_hint="保留首错与尾部汇总"),
                         }, ensure_ascii=False), None
             return json.dumps({"accepted": True}, ensure_ascii=False), {
                 "summary": summary,
@@ -1025,7 +1039,7 @@ def dispatch_subproject_task(
     if baseline_rc is not None:
         init_user += f"\n基线验收命令 `{clean_check_cmd}` 退出码: {baseline_rc}\n"
         if baseline_rc != 0 and last_check_out:
-            init_user += f"基线输出尾部：\n{_truncate_text(last_check_out, 2200, tail_mode=True)}\n"
+            init_user += f"基线输出（头尾摘录）：\n{_truncate_text(last_check_out, 2200, head_ratio=0.4, omission_hint='保留首错与尾部汇总')}\n"
     init_user += "\n请开始自主探索并完成任务。"
 
     messages: list[dict[str, Any]] = [
@@ -1321,7 +1335,7 @@ def dispatch_subproject_task(
         "last_check_returncode": last_check_rc,
         "summary": _truncate_text(final_summary, 900),
         "verification_note": _truncate_text(final_ver_note, 300),
-        "last_check_output_tail": _truncate_text(last_check_out, 800, tail_mode=True) if last_check_rc not in (None, 0) else "",
+        "last_check_output_tail": _truncate_text(last_check_out, 900, head_ratio=0.4, omission_hint="完整日志见 artifacts.check_log") if last_check_rc not in (None, 0) else "",
         "artifacts": artifacts,
     }
     return compact_return

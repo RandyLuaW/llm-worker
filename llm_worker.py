@@ -756,6 +756,186 @@ def chat_completion(
     return out
 
 
+def _parse_file_spec(raw: str) -> tuple[str, int | None, int | None]:
+    """Parse 'path' or 'path:start-end' / 'path:start-' while preserving Windows drive letters."""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("文件路径不能为空")
+    if Path(s).expanduser().exists():
+        return s, None, None
+    m = re.match(r"^(.*):(\d+)-(\d*)$", s)
+    if m:
+        path_part = m.group(1).strip()
+        start_ln = int(m.group(2))
+        end_ln = int(m.group(3)) if m.group(3) else None
+        if start_ln < 1:
+            raise ValueError(f"起始行号必须 >= 1: {raw}")
+        if end_ln is not None and end_ln < start_ln:
+            raise ValueError(f"结束行号不能小于起始行号: {raw}")
+        return path_part, start_ln, end_ln
+    return s, None, None
+
+
+def _load_ask_attachments(
+    cfg: WorkerConfig,
+    *,
+    files: list[str] | None = None,
+    file_ranges: list[dict[str, Any]] | None = None,
+    root: str | None = None,
+    max_total_bytes: int | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Read local files / line ranges in-process so the parent agent never ingests raw file text."""
+    specs: list[tuple[str, int | None, int | None]] = []
+    for raw in (files or []):
+        if isinstance(raw, str) and raw.strip():
+            specs.append(_parse_file_spec(raw))
+    for item in (file_ranges or []):
+        if not isinstance(item, dict):
+            raise ValueError("file_ranges 元素必须是对象（包含 path 及可选 start_line / end_line / max_lines）")
+        p_raw = str(item.get("path") or "").strip()
+        if not p_raw:
+            raise ValueError("file_ranges 条目缺少 path")
+        start_ln = _coerce_optional_int(item.get("start_line"), 1)
+        end_ln = _coerce_optional_int(item.get("end_line"), 1)
+        max_lns = _coerce_optional_int(item.get("max_lines"), 1)
+        if end_ln is None and max_lns is not None:
+            base_s = start_ln or 1
+            start_ln = base_s
+            end_ln = base_s + max_lns - 1
+        if start_ln is not None and end_ln is not None and end_ln < start_ln:
+            raise ValueError(f"file_ranges 结束行号小于起始行号: {p_raw}")
+        specs.append((p_raw, start_ln, end_ln))
+
+    if not specs:
+        return "", []
+
+    base_root = Path(root).expanduser().resolve() if root else None
+    cwd_root = Path.cwd().resolve()
+    total_budget = max(8192, min(1024 * 1024, int(max_total_bytes or 240000)))
+    per_file_cap = max(4096, cfg.max_file_bytes)
+    raw_read_cap = max(per_file_cap * 8, 4 * 1024 * 1024)
+
+    used_bytes = 0
+    blocks: list[str] = []
+    meta_list: list[dict[str, Any]] = []
+
+    for raw_path, start_ln, end_ln in specs:
+        p = Path(raw_path).expanduser()
+        if base_root is not None:
+            cand = (base_root / p).resolve() if not p.is_absolute() else p.resolve()
+            if not cand.is_relative_to(base_root):
+                raise ValueError(f"禁止越界读取 root 之外的文件: {raw_path}")
+            display_path = cand.relative_to(base_root).as_posix()
+        else:
+            cand = (cwd_root / p).resolve() if not p.is_absolute() else p.resolve()
+            try:
+                display_path = cand.relative_to(cwd_root).as_posix()
+            except ValueError:
+                display_path = str(cand)
+
+        if not cand.is_file():
+            raise FileNotFoundError(f"附件文件不存在: {raw_path}")
+
+        file_size = cand.stat().st_size
+        with cand.open("rb") as fh:
+            raw_bytes = fh.read(raw_read_cap + 1)
+        if _is_binary_bytes(raw_bytes[:4096]):
+            raise ValueError(f"二进制文件不支持作为文本附件读取: {display_path}")
+        raw_truncated = len(raw_bytes) > raw_read_cap or file_size > raw_read_cap
+        if len(raw_bytes) > raw_read_cap:
+            raw_bytes = raw_bytes[:raw_read_cap]
+
+        text = raw_bytes.decode("utf-8", errors="replace")
+        all_lines = text.splitlines()
+        total_lines = len(all_lines)
+
+        eff_start = start_ln or 1
+        eff_end = min(end_ln, total_lines) if end_ln is not None else total_lines
+        if eff_start > total_lines and total_lines > 0:
+            selected_lines: list[str] = []
+        else:
+            selected_lines = all_lines[eff_start - 1 : eff_end]
+
+        remaining_total = max(0, total_budget - used_bytes)
+        file_budget = min(per_file_cap, remaining_total)
+        kept_lines: list[str] = []
+        kept_bytes = 0
+        truncated = raw_truncated
+
+        if file_budget == 0 and selected_lines:
+            truncated = True
+        else:
+            for offset, line in enumerate(selected_lines):
+                ln_no = eff_start + offset
+                rendered = f"{ln_no}: {line}"
+                line_bytes = len(rendered.encode("utf-8")) + 1
+                if kept_bytes + line_bytes > file_budget:
+                    truncated = True
+                    break
+                kept_lines.append(rendered)
+                kept_bytes += line_bytes
+
+        actual_end = eff_start + len(kept_lines) - 1 if kept_lines else eff_start - 1
+
+        used_bytes += kept_bytes
+        meta_list.append({
+            "path": display_path,
+            "start_line": eff_start,
+            "end_line": actual_end,
+            "total_lines": total_lines,
+            "bytes": kept_bytes,
+            "truncated": truncated,
+        })
+        trunc_note = "，已按字节上限截断" if truncated else ""
+        blocks.append(
+            f"### 文件: `{display_path}` (L{eff_start}-L{actual_end} / 共 {total_lines} 行{trunc_note})\n"
+            f"```\n" + "\n".join(kept_lines) + "\n```"
+        )
+
+    section = (
+        "\n\n以下为本地自动读取的参考文件内容（带 1-based 行号，请基于真实代码行号作答）：\n\n"
+        + "\n\n".join(blocks)
+    )
+    return section, meta_list
+
+
+def run_ask(
+    cfg: WorkerConfig,
+    *,
+    prompt: str,
+    system: str | None = None,
+    model: str | None = None,
+    temperature: float | None = None,
+    files: list[str] | None = None,
+    file_ranges: list[dict[str, Any]] | None = None,
+    root: str | None = None,
+    max_total_bytes: int | None = None,
+) -> dict[str, Any]:
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("prompt 不能为空")
+    attach_text, attached_meta = _load_ask_attachments(
+        cfg,
+        files=files,
+        file_ranges=file_ranges,
+        root=root,
+        max_total_bytes=max_total_bytes,
+    )
+    messages: list[dict[str, Any]] = []
+    if system:
+        messages.append({"role": "system", "content": str(system)})
+    messages.append({"role": "user", "content": clean_prompt + attach_text})
+    res = chat_completion(
+        cfg,
+        messages,
+        model=model,
+        temperature=temperature,
+    )
+    if attached_meta:
+        res["attached_files"] = attached_meta
+    return res
+
+
 def extract_json_payload(text: str) -> Any:
     """Extract the first valid JSON object/array from model output (handles fences and <think>)."""
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
@@ -2028,19 +2208,39 @@ MCP_TOOLS = [
             "properties": {
                 "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
                 "base_url": {"type": "string", "description": "可选，覆盖网关 base_url"},
+                "max_response_chars": {"type": "integer", "description": "可选，覆盖本次 MCP 回传字符预算上限（默认 4500）"},
             },
         },
     },
     {
         "name": "worker_ask",
-        "description": "向子模型派发单轮轻/中量文本或分析任务（高难度架构/复杂排查禁派）。按档位选模型：轻任务用低价中等能力模型，中等局部任务用中价中等能力模型。",
+        "description": "向子模型派发单轮轻/中量文本或代码分析任务（高难度架构/复杂排查禁派）。支持通过 files / file_ranges 让后台进程直接读取本地大文件并带行号发给子模型，父模型上下文零污染。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "具体任务提示词"},
                 "system": {"type": "string", "description": "可选系统指令"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "可选，后台直接读取的本地文件路径列表（支持 'path/file.h:1-800' 或 'path/file.h:801-' 行范围切片）"},
+                "file_ranges": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "start_line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                            "max_lines": {"type": "integer"},
+                        },
+                        "required": ["path"],
+                    },
+                    "description": "可选，结构化文件与行号范围列表（先按行切片再计字节预算）",
+                },
+                "root": {"type": "string", "description": "可选，解析 files 相对路径的根目录（传此项时强制禁止越界读取）"},
+                "max_total_bytes": {"type": "integer", "description": "可选，所有附件合计字节上限（默认 240000）"},
+                "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
                 "model": {"type": "string", "description": "可选子模型 ID，须在网关可用列表内（默认取配置中的 default_model）"},
                 "temperature": {"type": "number", "description": "采样温度，默认 0.2"},
+                "max_response_chars": {"type": "integer", "description": "可选，覆盖本次 MCP 回传字符预算上限（默认 4500）"},
             },
             "required": ["prompt"],
         },
@@ -2057,8 +2257,10 @@ MCP_TOOLS = [
                 "extensions": {"type": "array", "items": {"type": "string"}, "description": "可选，仅审计指定后缀如 ['.py', '.ts']"},
                 "checklist": {"type": "array", "items": {"type": "string"}, "description": "可选，自定义审计清单条目"},
                 "model": {"type": "string", "description": "可选子模型 ID，须在网关可用列表内（默认取配置中的 default_model）"},
+                "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
                 "max_workers": {"type": "integer", "description": "并发数（1..6，默认 3）"},
                 "output_path": {"type": "string", "description": "可选，将报告写入 .json 或 .md 文件"},
+                "max_response_chars": {"type": "integer", "description": "可选，覆盖本次 MCP 回传字符预算上限（默认 4500）"},
             },
         },
     },
@@ -2074,8 +2276,10 @@ MCP_TOOLS = [
                 "check_cmd": {"type": "string", "description": "确定性验收命令（如 pytest / cmake --build / npm run build）"},
                 "max_iters": {"type": "integer", "description": "最大修复轮次（1..8，默认 3）"},
                 "model": {"type": "string", "description": "可选子模型 ID，须在网关可用列表内（默认取配置中的 default_model）"},
+                "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
                 "dry_run": {"type": "boolean", "description": "若为 true，只校验模型方案不写盘"},
                 "baseline_check": {"type": "boolean", "description": "是否在首轮前先跑一次基线 check_cmd（默认 true）"},
+                "max_response_chars": {"type": "integer", "description": "可选，覆盖本次 MCP 回传字符预算上限（默认 4500）"},
             },
             "required": ["workdir", "allowed_files", "task", "check_cmd"],
         },
@@ -2091,6 +2295,7 @@ MCP_TOOLS = [
                 "name": {"type": "string", "description": "worktree 任务名（字母/数字/._-）"},
                 "base_ref": {"type": "string", "description": "create 时的基线分支/提交，默认 HEAD"},
                 "force": {"type": "boolean", "description": "cleanup 时是否强制移除未提交改动"},
+                "max_response_chars": {"type": "integer", "description": "可选，覆盖本次 MCP 回传字符预算上限（默认 4500）"},
             },
             "required": ["action", "repo", "name"],
         },
@@ -2135,16 +2340,17 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
 
     if name == "worker_ask":
         cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
-        messages = []
-        if args.get("system"):
-            messages.append({"role": "system", "content": str(args["system"])})
-        messages.append({"role": "user", "content": str(args["prompt"])})
         temp_arg = float(args["temperature"]) if args.get("temperature") is not None else None
-        return chat_completion(
+        return run_ask(
             cfg,
-            messages,
+            prompt=str(args["prompt"]),
+            system=args.get("system"),
             model=args.get("model"),
             temperature=temp_arg,
+            files=[str(x) for x in (args.get("files") or [])],
+            file_ranges=args.get("file_ranges"),
+            root=args.get("root"),
+            max_total_bytes=args.get("max_total_bytes"),
         )
 
     if name == "worker_audit":
@@ -2342,9 +2548,12 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     ui.add_argument("--config", dest="config_path", help="指定要编辑的配置文件路径")
 
-    ask = sub.add_parser("ask", help="向子模型派发单轮问答/分析任务")
+    ask = sub.add_parser("ask", help="向子模型派发单轮问答/代码分析任务（支持本地直接读文件，父上下文零污染）")
     ask.add_argument("prompt", nargs="?", help="任务提示词（省略时传 - 从 stdin 读取）")
     ask.add_argument("--system", help="可选系统指令")
+    ask.add_argument("--file", dest="ask_files", action="append", help="后台读取的本地文件（可重复，支持 path:start-end 切片）")
+    ask.add_argument("--root", dest="ask_root", help="解析 --file 相对路径的根目录（禁止越界）")
+    ask.add_argument("--max-total-bytes", type=int, help="所有附件合计字节上限（默认 240000）")
     ask.add_argument("--temperature", type=float, default=None)
     ask.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID")
 
@@ -2478,12 +2687,15 @@ def main(argv: list[str] | None = None) -> int:
                 prompt = sys.stdin.read().strip()
             if not prompt:
                 raise ValueError("prompt 不能为空")
-            res = chat_completion(
+            res = run_ask(
                 cfg,
-                ([{"role": "system", "content": args.system}] if args.system else [])
-                + [{"role": "user", "content": prompt}],
+                prompt=prompt,
+                system=args.system,
                 model=effective_model,
                 temperature=args.temperature,
+                files=args.ask_files or [],
+                root=args.ask_root,
+                max_total_bytes=args.max_total_bytes,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0

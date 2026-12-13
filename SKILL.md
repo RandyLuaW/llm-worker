@@ -42,7 +42,7 @@ description: >-
 
 MCP 工具：
 - `dispatch_subproject_task`（推荐粗粒度子代理入口）
-- `worker_list_models` / `worker_ask` / `worker_audit` / `worker_worktree` / `worker_compile_loop`
+- `worker_list_models` / `worker_ask`（支持 `files` / `file_ranges` 后台直读大文件）/ `worker_audit` / `worker_worktree` / `worker_compile_loop`（所有工具均支持 `max_response_chars`）
 
 命令行（`<LOW_COST_MODEL>` / `<MID_COST_MODEL>` 换成你配置里的真实模型 ID）：
 
@@ -56,6 +56,7 @@ python llm_worker.py agent --repo <repo> \
   --check "pytest tests/test_foo.py" \
   --fallback-model <MID_COST_MODEL> --max-steps 14
 python llm_worker.py audit src/ --ext .py --output audit_report.md
+python llm_worker.py ask --root <repo> --file "include/BigHeader.h:1-800" "总结该头文件接口与结构体布局"
 python llm_worker.py ask --model <MID_COST_MODEL> "为以下接口生成单元测试草稿"
 ```
 

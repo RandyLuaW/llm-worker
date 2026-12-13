@@ -118,6 +118,17 @@ class SubAgentMockHandler(BaseHTTPRequestHandler):
         cls.step_counter += 1
         st = cls.step_counter
 
+        if cls.scenario == "ask_echo":
+            self._send(200, {
+                "model": model,
+                "choices": [{
+                    "message": {"content": "Analyzed attached header ranges."},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"total_tokens": 55},
+            })
+            return
+
         if cls.scenario == "native_tools":
             if st == 1:
                 # Try reading + illegally writing secret.txt to verify whitelist gate
@@ -471,6 +482,89 @@ class SubAgentAndBudgetTests(unittest.TestCase):
         )
         self.assertTrue(no_res["ok"])
         self.assertFalse(no_res["params"]["supports_tool_calling"])
+
+
+
+    def test_ask_with_local_files_and_line_ranges(self):
+        SubAgentMockHandler.scenario = "ask_echo"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            header = root / "Actor.h"
+            # 1200 lines header (> small byte budget if read whole, but slice should work cleanly)
+            lines = [f"// line {i}: int field_{i} = {i};" for i in range(1, 1201)]
+            header.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            bin_f = root / "mod.pdb"
+            bin_f.write_bytes(b"\x00\x01\x02BINARY")
+
+            cfg = self._make_cfg("low-model")
+            res = llm_worker.run_ask(
+                cfg,
+                prompt="Summarize fields in the sliced range.",
+                files=["Actor.h:500-510"],
+                file_ranges=[{"path": "Actor.h", "start_line": 1000, "max_lines": 5}],
+                root=str(root),
+            )
+            self.assertIn("attached_files", res)
+            self.assertEqual(len(res["attached_files"]), 2)
+            self.assertEqual(res["attached_files"][0]["start_line"], 500)
+            self.assertEqual(res["attached_files"][0]["end_line"], 510)
+            self.assertEqual(res["attached_files"][0]["total_lines"], 1200)
+            self.assertFalse(res["attached_files"][0]["truncated"])
+            self.assertEqual(res["attached_files"][1]["start_line"], 1000)
+            self.assertEqual(res["attached_files"][1]["end_line"], 1004)
+
+            # Verify numbered lines actually sent to worker LLM
+            sent_user = SubAgentMockHandler.calls[-1]["messages"][-1]["content"]
+            self.assertIn("500: // line 500: int field_500 = 500;", sent_user)
+            self.assertIn("1004: // line 1004: int field_1004 = 1004;", sent_user)
+            self.assertNotIn("511: // line 511", sent_user)
+
+            # Binary file rejected
+            with self.assertRaises(ValueError):
+                llm_worker.run_ask(cfg, prompt="Read binary", files=["mod.pdb"], root=str(root))
+
+            # Path traversal outside root rejected
+            with self.assertRaises(ValueError):
+                llm_worker.run_ask(cfg, prompt="Escape", files=["../outside.txt"], root=str(root))
+
+    def test_compile_loop_head_tail_truncation_and_mcp_schemas(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td)
+            _init_temp_git_repo(repo_dir)
+            msvc_log = (
+                "Actor.cpp(42): error C2039: 'GetFormID': is not a member of 'RE::Actor'\n"
+                + ("note: see template instantiation context ...\n" * 400)
+                + "ninja: build stopped: subcommand failed.\n"
+            )
+            comp_res = {
+                "status": "failed",
+                "model": "low-model",
+                "workdir": str(repo_dir),
+                "check_cmd": "cmake --build build",
+                "iterations_used": 2,
+                "max_iters": 3,
+                "changed_files": ["math_mod.py"],
+                "last_check_returncode": 1,
+                "last_check_output": msvc_log,
+                "git_status_short": " M math_mod.py",
+                "total_tokens": 500,
+                "iterations": [],
+            }
+            compacted = llm_worker_agent.compact_mcp_response(
+                "worker_compile_loop", comp_res, max_chars=2400, artifact_base_dir=repo_dir
+            )
+            self.assertLessEqual(len(compacted), 2400)
+            parsed = json.loads(compacted)
+            excerpt = parsed["last_check_output_tail"]
+            # Both head root-cause error AND tail ninja summary preserved!
+            self.assertIn("error C2039", excerpt)
+            self.assertIn("ninja: build stopped", excerpt)
+            self.assertTrue(Path(parsed["artifacts"]["check_log"]).is_file())
+
+        # Every MCP tool declares max_response_chars
+        for tool in llm_worker.MCP_TOOLS:
+            props = tool["inputSchema"]["properties"]
+            self.assertIn("max_response_chars", props, f"{tool['name']} missing max_response_chars")
 
 
 if __name__ == "__main__":
