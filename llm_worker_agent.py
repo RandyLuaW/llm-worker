@@ -245,6 +245,7 @@ def _compact_compile_loop_result(result: dict[str, Any], artifacts: dict[str, st
         "truncated_for_mcp": True,
         "status": result.get("status"),
         "model": result.get("model"),
+        "tier": result.get("tier"),
         "workdir": result.get("workdir"),
         "check_cmd": result.get("check_cmd"),
         "iterations_used": result.get("iterations_used"),
@@ -284,6 +285,9 @@ def _compact_worktree_result(result: dict[str, Any], artifacts: dict[str, str], 
 def _compact_ask_result(result: dict[str, Any], artifacts: dict[str, str], max_chars: int) -> dict[str, Any]:
     return {
         "truncated_for_mcp": True,
+        "provider_id": result.get("provider_id"),
+        "tier": result.get("tier"),
+        "failover_used": result.get("failover_used"),
         "requested_model": result.get("requested_model"),
         "served_model": result.get("served_model"),
         "finish_reason": result.get("finish_reason"),
@@ -626,10 +630,38 @@ def _fingerprint_error(text: str) -> str:
 
 
 def _pick_tier_label(cfg: llm_worker.WorkerConfig, model_id: str) -> str:
+    spec_pid, clean_model = llm_worker.split_provider_model(model_id)
     for key, _label, models in cfg.model_tiers:
-        if model_id in models:
+        if clean_model in models:
             return key
+    if cfg.routing:
+        matches = cfg.routing.find_tiers_containing(spec_pid, clean_model)
+        if matches:
+            return matches[0][0].key
     return ""
+
+
+def _is_forbidden_escalation_target(
+    cfg: llm_worker.WorkerConfig,
+    *,
+    model_id: str | None = None,
+    tier_name: str | None = None,
+) -> bool:
+    if tier_name:
+        low = tier_name.strip().lower()
+        if cfg.routing:
+            t_obj = cfg.routing.find_tier(tier_name)
+            if t_obj is not None:
+                return not t_obj.allow_auto_delegate
+        return low in ("high", "high_cost_strong_capability")
+    if model_id:
+        spec_pid, clean_model = llm_worker.split_provider_model(model_id)
+        if cfg.routing:
+            matches = cfg.routing.find_tiers_containing(spec_pid, clean_model)
+            if matches:
+                return all(not t.allow_auto_delegate for t, _idx in matches)
+        return _pick_tier_label(cfg, clean_model) == "high_cost_strong_capability"
+    return False
 
 
 def _build_handoff_markdown(report: dict[str, Any], diff_text: str) -> str:
@@ -682,7 +714,10 @@ def dispatch_subproject_task(
     allowed_globs: list[str] | None = None,
     check_cmd: str | None = None,
     model: str | None = None,
+    tier: str | None = None,
     fallback_model: str | None = None,
+    fallback_tier: str | None = None,
+    allow_failover: bool | None = None,
     max_steps: int = 14,
     max_tokens_budget: int = 120000,
     wall_timeout_sec: int = 300,
@@ -699,13 +734,29 @@ def dispatch_subproject_task(
     t_start = time.monotonic()
     run_id = _utc_run_id("task")
 
-    use_model = (model or cfg.default_model).strip()
-    llm_worker._enforce_allowed_model(use_model, cfg.allowed_models)
+    clean_model = (model or "").strip() or None
+    clean_tier = (tier or "").strip() or (cfg.default_tier if not clean_model else None)
+    if not clean_model and not clean_tier and not (cfg.routing and cfg.routing.enabled):
+        clean_model = cfg.default_model
+    if clean_model and "::" not in clean_model and not (cfg.routing and cfg.routing.enabled):
+        llm_worker._enforce_allowed_model(clean_model, cfg.allowed_models)
+    use_model = clean_model or (f"tier:{clean_tier}" if clean_tier else cfg.default_model)
 
-    fb_model = (fallback_model or "").strip()
+    fb_tier = (fallback_tier or "").strip() or None
+    if fb_tier:
+        if _is_forbidden_escalation_target(cfg, tier_name=fb_tier):
+            raise ValueError(f"安全红线：禁止将高价强能力/禁自动下放档位 `{fb_tier}` 设为子代理自动升档目标")
+        if cfg.routing:
+            t_obj = cfg.routing.find_tier(fb_tier)
+            if t_obj is None or not t_obj.enabled_candidates():
+                raise ValueError(f"升档目标档位 `{fb_tier}` 未配置可用候选模型")
+            fb_tier = t_obj.key
+
+    fb_model = (fallback_model or "").strip() or None
     if fb_model:
-        llm_worker._enforce_allowed_model(fb_model, cfg.allowed_models)
-        if _pick_tier_label(cfg, fb_model) == "high_cost_strong_capability":
+        if "::" not in fb_model and not (cfg.routing and cfg.routing.enabled):
+            llm_worker._enforce_allowed_model(fb_model, cfg.allowed_models)
+        if _is_forbidden_escalation_target(cfg, model_id=fb_model):
             raise ValueError(f"安全红线：禁止将高价强能力档位模型 `{fb_model}` 设为子代理自动升档目标")
 
     max_steps = max(1, min(24, int(max_steps)))
@@ -996,7 +1047,8 @@ def dispatch_subproject_task(
         raise ValueError(f"未知工具: {name}")
 
     # 4. Determine initial protocol (native OpenAI tools vs JSON action loop)
-    mp = cfg.get_model_params(use_model)
+    _, plain_use_model = llm_worker.split_provider_model(clean_model or cfg.default_model)
+    mp = cfg.get_model_params(plain_use_model)
     proto = (protocol or "auto").strip().lower()
     if proto == "json":
         use_native_tools = False
@@ -1048,7 +1100,11 @@ def dispatch_subproject_task(
     ]
 
     # 5. Sub-agent main loop
-    active_model = use_model
+    active_model: str | None = clean_model
+    active_tier: str | None = clean_tier
+    last_served_model = clean_model or cfg.default_model
+    last_served_provider = cfg.provider_id
+    failover_events = 0
     escalated = False
     total_tokens = 0
     steps_used = 0
@@ -1074,19 +1130,30 @@ def dispatch_subproject_task(
         messages[:] = head + [{"role": "user", "content": digest}] + tail
 
     def _try_escalate(reason_desc: str) -> bool:
-        nonlocal active_model, escalated, consecutive_same_fail, repeat_call_count, last_call_sig
-        if not fb_model or escalated or fb_model == active_model:
+        nonlocal active_model, active_tier, escalated, consecutive_same_fail, repeat_call_count, last_call_sig
+        if escalated:
             return False
-        active_model = fb_model
+        target_desc = ""
+        if fb_tier and fb_tier != active_tier:
+            active_tier = fb_tier
+            active_model = None
+            target_desc = f"tier:{fb_tier}"
+            trace.append({"step": steps_used, "event": "escalated", "to_tier": fb_tier, "reason": reason_desc})
+        elif fb_model and fb_model != active_model:
+            active_model = fb_model
+            active_tier = None
+            target_desc = fb_model
+            trace.append({"step": steps_used, "event": "escalated", "to_model": fb_model, "reason": reason_desc})
+        else:
+            return False
         escalated = True
         consecutive_same_fail = 0
         repeat_call_count = 0
         last_call_sig = ""
-        trace.append({"step": steps_used, "event": "escalated", "to_model": fb_model, "reason": reason_desc})
         messages.append({
             "role": "user",
             "content": (
-                f"[模型升档交接] 前序模型因 `{reason_desc}` 受阻，现已切换到备援模型 `{fb_model}`。\n"
+                f"[模型升档交接] 前序模型因 `{reason_desc}` 受阻，现已切换到备援目标 `{target_desc}`。\n"
                 f"当前已修改文件: {sorted(changed_files)}；最近验收退出码: {last_check_rc}。\n"
                 "请先用 git_diff / read_lines 核对当前改动，换思路解决阻塞问题。"
             ),
@@ -1104,12 +1171,14 @@ def dispatch_subproject_task(
         steps_used = step
         _prune_messages()
 
-        # Call model (with automatic fallback from native tools -> JSON action mode on 400)
+        # Call model (horizontal failover inside active_tier + native tools -> JSON fallback on 400)
         try:
             res = llm_worker.chat_completion(
                 cfg,
                 messages,
                 model=active_model,
+                tier=active_tier,
+                allow_failover=allow_failover,
                 temperature=0.15,
                 max_tokens=4096,
                 tools=tool_schemas if use_native_tools else None,
@@ -1124,6 +1193,8 @@ def dispatch_subproject_task(
                     cfg,
                     messages,
                     model=active_model,
+                    tier=active_tier,
+                    allow_failover=allow_failover,
                     temperature=0.15,
                     max_tokens=4096,
                 )
@@ -1131,6 +1202,18 @@ def dispatch_subproject_task(
                 stop_reason = f"llm_error: {str(exc)[:200]}"
                 trace.append({"step": step, "event": "llm_error", "error": str(exc)[:400]})
                 break
+
+        last_served_model = str(res.get("served_model") or res.get("requested_model") or last_served_model)
+        last_served_provider = str(res.get("provider_id") or last_served_provider)
+        if res.get("failover_used"):
+            failover_events += 1
+            trace.append({
+                "step": step,
+                "event": "channel_failover",
+                "provider": last_served_provider,
+                "model": last_served_model,
+                "tier": res.get("tier") or active_tier,
+            })
 
         usage = res.get("usage") or {}
         total_tokens += int(usage.get("total_tokens") or 0)
@@ -1220,7 +1303,8 @@ def dispatch_subproject_task(
             clipped_obs = _truncate_text(obs, _SUBAGENT_TOOL_RESULT_CHAR_CAP)
             trace.append({
                 "step": step,
-                "model": active_model,
+                "provider": last_served_provider,
+                "model": active_model or last_served_model,
                 "tool": tname,
                 "args_keys": sorted(targs.keys()) if isinstance(targs, dict) else [],
                 "ok": ok_flag,
@@ -1273,12 +1357,16 @@ def dispatch_subproject_task(
         diff_text = llm_worker._decode_bytes(df.stdout)
 
     elapsed_sec = round(time.monotonic() - t_start, 2)
+    reported_model = active_model or last_served_model
     full_report: dict[str, Any] = {
         "run_id": run_id,
         "status": status,
         "stop_reason": stop_reason,
-        "model": active_model,
+        "provider": last_served_provider,
+        "model": reported_model,
+        "tier": active_tier,
         "initial_model": use_model,
+        "failover_events": failover_events,
         "escalated": escalated,
         "protocol_used": "tools" if use_native_tools else "json",
         "workdir": str(root),
@@ -1320,7 +1408,10 @@ def dispatch_subproject_task(
         "run_id": run_id,
         "status": status,
         "stop_reason": stop_reason,
-        "model": active_model,
+        "provider": last_served_provider,
+        "model": reported_model,
+        "tier": active_tier,
+        "failover_events": failover_events,
         "escalated": escalated,
         "protocol_used": "tools" if use_native_tools else "json",
         "workdir": str(root),

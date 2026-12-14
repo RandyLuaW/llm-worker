@@ -1,6 +1,60 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "active_provider": "default",
+  "routing": {
+    "enabled": false,
+    "default_tier": "low",
+    "strategy": "priority_failover",
+    "failover": {
+      "explicit_model_failover": false,
+      "retry_on_status": [
+        408,
+        429,
+        500,
+        502,
+        503,
+        504
+      ],
+      "retry_on_channel_error": [
+        401,
+        402,
+        403,
+        404
+      ],
+      "retry_on_network_error": true,
+      "max_attempts": 4,
+      "cooldown_sec": 60
+    },
+    "tiers": {
+      "low": {
+        "label": "低价 · 轻量任务（默认）",
+        "aliases": [
+          "low_cost_medium_capability"
+        ],
+        "allow_auto_delegate": true,
+        "strategy": "",
+        "candidates": []
+      },
+      "mid": {
+        "label": "中价 · 中等任务",
+        "aliases": [
+          "mid_cost_medium_capability"
+        ],
+        "allow_auto_delegate": true,
+        "strategy": "",
+        "candidates": []
+      },
+      "high": {
+        "label": "高价 · 强能力（默认不下放）",
+        "aliases": [
+          "high_cost_strong_capability"
+        ],
+        "allow_auto_delegate": false,
+        "strategy": "",
+        "candidates": []
+      }
+    }
+  },
   "providers": {
     "default": {
       "name": "默认提供商",
@@ -28,9 +82,9 @@
       "timeout_sec": 120,
       "max_concurrency": 3,
       "max_file_bytes": 160000,
+      "max_mcp_response_chars": 4500,
       "extra_headers": {},
-      "models": {},
-      "max_mcp_response_chars": 4500
+      "models": {}
     }
   }
 }

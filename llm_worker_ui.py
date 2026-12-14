@@ -49,8 +49,9 @@ def _sanitize_doc_for_ui(doc: dict[str, Any]) -> dict[str, Any]:
         p_copy["api_key_action"] = "keep"
         out_providers[pid] = p_copy
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "active_provider": norm["active_provider"],
+        "routing": norm["routing"],
         "providers": out_providers,
     }
 
@@ -78,9 +79,13 @@ def _merge_saved_secrets(incoming_doc: dict[str, Any], existing_doc: dict[str, A
             p_copy["api_key"] = new_key if new_key else old_key
         merged_provs[pid] = p_copy
 
+    raw_routing = incoming_doc.get("routing")
+    if not isinstance(raw_routing, dict):
+        raw_routing = existing_norm.get("routing")
     clean = llm_worker.normalize_config_doc({
-        "schema_version": 2,
+        "schema_version": 3,
         "active_provider": incoming_doc.get("active_provider"),
+        "routing": raw_routing,
         "providers": merged_provs,
     })
     return clean
@@ -290,6 +295,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .tabs { display: flex; gap: 6px; margin-bottom: 8px; }
   .tab { padding: 4px 10px; font-size: 12px; border-radius: 6px; border: 1px solid var(--border); cursor: pointer; }
   .tab.on { background: rgba(56, 189, 248, 0.18); border-color: var(--accent); color: #7dd3fc; }
+  .view-tabs { display: flex; gap: 8px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .view-tab {
+    padding: 7px 14px; font-size: 13px; font-weight: 600; border-radius: 8px;
+    border: 1px solid var(--border); background: #0f172a; color: var(--muted); cursor: pointer;
+  }
+  .view-tab.on {
+    background: rgba(56, 189, 248, 0.16); border-color: var(--accent); color: #7dd3fc;
+  }
+  .tier-card {
+    background: #0d1526; border: 1px solid var(--border); border-radius: 10px;
+    padding: 13px 15px; margin-bottom: 12px;
+  }
+  .tier-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    flex-wrap: wrap; margin-bottom: 10px;
+  }
+  .cand-add-bar {
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px;
+    padding-top: 10px; border-top: 1px dashed var(--border);
+  }
+  .prio-pill {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+  }
+  .prio-pill.backup { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; }
+  .warn-pill {
+    display: inline-block; padding: 2px 6px; border-radius: 6px; font-size: 11px;
+    background: rgba(248, 113, 113, 0.15); color: #fca5a5;
+  }
 </style>
 </head>
 <body>
@@ -309,6 +343,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <div class="layout">
   <aside>
+    <button id="openRoutingAsideBtn" class="primary" style="width:100%;margin-bottom:12px">⚡ 上级路由与档位控制</button>
     <div class="section-title">
       <span>模型提供商</span>
       <button id="addProvBtn" class="sm primary">+ 新增</button>
@@ -329,6 +364,78 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       当前正在编辑默认配置路径。如果该文件位于 Git 仓库中，请勿直接写入明文 API Key（建议使用密钥文件或环境变量，或切回「用户配置」）。
     </div>
 
+    <div class="view-tabs">
+      <button id="tabRoutingBtn" class="view-tab on">⚡ 上级控制：跨源档位路由与备援</button>
+      <button id="tabProvidersBtn" class="view-tab">🔌 提供商资源池与模型探测</button>
+    </div>
+
+    <!-- Upper-level Routing & Failover View -->
+    <div id="routingView">
+      <section class="card">
+        <div class="section-title">
+          <span>上级路由总控与故障转移策略</span>
+          <span id="routingStatusBadge" class="badge"></span>
+        </div>
+        <div style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:12px">
+          <label class="chk-label" style="font-weight:600">
+            <input id="rEnabled" type="checkbox" /> 启用上级跨渠道路由（按档位混排多来源模型 + 首选不可用自动轮询备用）
+          </label>
+          <label class="chk-label" title="默认关闭：显式传入 --model / model 时严格直连不切备；开启后若命中某档位候选，故障时将自动沿所属档位顺延切备。">
+            <input id="rExplicitFailover" type="checkbox" /> 显式指定模型失败时自动切所属档位备用（默认关闭 = 严格直连）
+          </label>
+          <label class="chk-label">
+            <input id="rRetryNet" type="checkbox" /> 网络断开 / 超时 / 响应异常时切备
+          </label>
+        </div>
+        <div class="grid-4">
+          <div class="field">
+            <label>默认派发档位 (default_tier)</label>
+            <select id="rDefaultTier"></select>
+          </div>
+          <div class="field">
+            <label>全局调度策略 (strategy)</label>
+            <select id="rStrategy">
+              <option value="priority_failover">priority_failover（严格首选，失败按序切备）</option>
+              <option value="round_robin">round_robin（健康候选轮询分摊，失败跳过）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>单次请求最大尝试数 (max_attempts)</label>
+            <input id="rMaxAttempts" type="number" min="1" max="16" />
+          </div>
+          <div class="field">
+            <label>进程内熔断冷却秒数 (cooldown_sec，不落盘)</label>
+            <input id="rCooldownSec" type="number" min="0" max="3600" />
+          </div>
+        </div>
+        <div class="grid-2" style="margin-top:10px">
+          <div class="field">
+            <label>瞬态限流/服务故障切备状态码（逗号分隔）</label>
+            <input id="rRetryStatus" type="text" placeholder="408, 429, 500, 502, 503, 504" />
+          </div>
+          <div class="field">
+            <label>渠道鉴权/余额/下线切备状态码（逗号分隔）</label>
+            <input id="rRetryChannel" type="text" placeholder="401, 402, 403, 404" />
+          </div>
+        </div>
+        <p class="muted" style="margin-top:8px">
+          说明：400 参数/工具不兼容错误不会误触发切备；熔断表仅存进程内存（不写临时文件），全冷却时自动半开探测最早冷却候选。
+        </p>
+      </section>
+
+      <section class="card">
+        <div class="section-title">
+          <span>档位混排编排（支持将不同提供商的模型混入同一档位，按序号排定首选 → 备用）</span>
+          <div class="btn-row">
+            <input id="newTierKeyInput" type="text" placeholder="自定义档位 ID（如 fast）" style="width:180px" />
+            <button id="addTierBtn" class="sm">+ 新增档位</button>
+          </div>
+        </div>
+        <div id="routingTiersContainer"></div>
+      </section>
+    </div>
+
+    <div id="providersView" style="display:none">
     <!-- 1. Provider Connection Card -->
     <section class="card">
       <div class="section-title">
@@ -488,6 +595,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <textarea id="pAllowedModels" rows="2" placeholder="每行一个模型 ID，留空表示允许该网关下的任意模型"></textarea>
       </div>
     </section>
+    </div>
   </main>
 </div>
 
@@ -502,6 +610,8 @@ let state = {
   doc: null,
   selectedPid: null,
   dirty: false,
+  activeView: "routing", // "routing" | "providers"
+  tierTestResults: {},   // { tierKey: { "provider::model": { ok, latency_ms, error, skipped } } }
   probed: [],      // [{id, owned_by, has_metadata, params, deepOk, latency_ms, error, selected}]
 };
 
@@ -585,6 +695,395 @@ function renderTargets() {
   $("repoWarn").style.display = state.target === "default" ? "block" : "none";
 }
 
+function switchView(view) {
+  state.activeView = view === "providers" ? "providers" : "routing";
+  $("routingView").style.display = state.activeView === "routing" ? "block" : "none";
+  $("providersView").style.display = state.activeView === "providers" ? "block" : "none";
+  $("tabRoutingBtn").classList.toggle("on", state.activeView === "routing");
+  $("tabProvidersBtn").classList.toggle("on", state.activeView === "providers");
+}
+
+function ensureRoutingDoc() {
+  if (!state.doc) return null;
+  if (!state.doc.routing || typeof state.doc.routing !== "object") {
+    state.doc.routing = {
+      enabled: false,
+      default_tier: "low",
+      strategy: "priority_failover",
+      failover: {
+        explicit_model_failover: false,
+        retry_on_status: [408, 429, 500, 502, 503, 504],
+        retry_on_channel_error: [401, 402, 403, 404],
+        retry_on_network_error: true,
+        max_attempts: 4,
+        cooldown_sec: 60,
+      },
+      tiers: {
+        low: { label: "低价 · 轻量任务（默认）", aliases: ["low_cost_medium_capability"], allow_auto_delegate: true, strategy: "", candidates: [] },
+        mid: { label: "中价 · 中等任务", aliases: ["mid_cost_medium_capability"], allow_auto_delegate: true, strategy: "", candidates: [] },
+        high: { label: "高价 · 强能力（默认不下放）", aliases: ["high_cost_strong_capability"], allow_auto_delegate: false, strategy: "", candidates: [] },
+      },
+    };
+  }
+  return state.doc.routing;
+}
+
+function getKnownModelsForProvider(pid) {
+  const p = state.doc && state.doc.providers && state.doc.providers[pid];
+  if (!p) return [];
+  const s = new Set();
+  if (p.default_model) s.add(p.default_model);
+  for (const m of Object.keys(p.models || {})) s.add(m);
+  for (const m of (p.allowed_models || [])) s.add(m);
+  return Array.from(s);
+}
+
+function parseStatusCodes(str) {
+  const out = [];
+  for (const part of String(str || "").split(/[,\s]+/)) {
+    const n = Number(part.trim());
+    if (Number.isInteger(n) && n >= 100 && n <= 599 && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+function renderRoutingView() {
+  const r = ensureRoutingDoc();
+  if (!r) return;
+  const fo = r.failover || (r.failover = {});
+  const tiers = r.tiers || (r.tiers = {});
+  const providers = (state.doc && state.doc.providers) || {};
+  const provIds = Object.keys(providers);
+
+  $("rEnabled").checked = Boolean(r.enabled);
+  $("rExplicitFailover").checked = Boolean(fo.explicit_model_failover);
+  $("rRetryNet").checked = fo.retry_on_network_error !== false;
+  $("rStrategy").value = r.strategy || "priority_failover";
+  $("rMaxAttempts").value = fo.max_attempts != null ? fo.max_attempts : 4;
+  $("rCooldownSec").value = fo.cooldown_sec != null ? fo.cooldown_sec : 60;
+  $("rRetryStatus").value = (fo.retry_on_status || [408, 429, 500, 502, 503, 504]).join(", ");
+  $("rRetryChannel").value = (fo.retry_on_channel_error || [401, 402, 403, 404]).join(", ");
+
+  const badge = $("routingStatusBadge");
+  if (r.enabled) {
+    badge.className = "badge active";
+    badge.textContent = "已启用 · 默认档位: " + (r.default_tier || "low");
+  } else {
+    badge.className = "badge";
+    badge.textContent = "未启用（沿用激活提供商模式）";
+  }
+
+  const defSel = $("rDefaultTier");
+  defSel.innerHTML = "";
+  for (const [tkey, tval] of Object.entries(tiers)) {
+    const opt = document.createElement("option");
+    opt.value = tkey;
+    opt.textContent = `${tkey} — ${tval.label || tkey}`;
+    if (tkey === r.default_tier) opt.selected = true;
+    defSel.appendChild(opt);
+  }
+
+  const wrap = $("routingTiersContainer");
+  wrap.innerHTML = "";
+  for (const [tkey, tval] of Object.entries(tiers)) {
+    if (!Array.isArray(tval.candidates)) tval.candidates = [];
+    const card = document.createElement("div");
+    card.className = "tier-card";
+
+    // Header
+    const head = document.createElement("div");
+    head.className = "tier-head";
+
+    const headLeft = document.createElement("div");
+    headLeft.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap";
+    const keySpan = document.createElement("span");
+    keySpan.className = "badge active mono";
+    keySpan.textContent = tkey;
+    const labelIn = document.createElement("input");
+    labelIn.type = "text";
+    labelIn.value = tval.label || tkey;
+    labelIn.style.width = "210px";
+    labelIn.oninput = () => { tval.label = labelIn.value; setDirty(true); };
+
+    const autoLbl = document.createElement("label");
+    autoLbl.className = "chk-label";
+    const autoChk = document.createElement("input");
+    autoChk.type = "checkbox";
+    autoChk.checked = tval.allow_auto_delegate !== false;
+    autoChk.onchange = () => { tval.allow_auto_delegate = autoChk.checked; setDirty(true); };
+    autoLbl.appendChild(autoChk);
+    autoLbl.appendChild(document.createTextNode("允许自动下放/升档"));
+
+    const stratSel = document.createElement("select");
+    stratSel.className = "inline-select";
+    for (const [sv, sl] of [["", "策略：跟随全局"], ["priority_failover", "策略：首选顺延"], ["round_robin", "策略：轮询分摊"]]) {
+      const o = document.createElement("option");
+      o.value = sv; o.textContent = sl;
+      if ((tval.strategy || "") === sv) o.selected = true;
+      stratSel.appendChild(o);
+    }
+    stratSel.onchange = () => { tval.strategy = stratSel.value; setDirty(true); };
+
+    headLeft.appendChild(keySpan);
+    headLeft.appendChild(labelIn);
+    headLeft.appendChild(autoLbl);
+    headLeft.appendChild(stratSel);
+
+    const headRight = document.createElement("div");
+    headRight.className = "btn-row";
+    const testTierBtn = document.createElement("button");
+    testTierBtn.className = "sm primary";
+    testTierBtn.textContent = "⚡ 一键巡检本档位";
+    testTierBtn.onclick = async () => {
+      if (!tval.candidates.length) { showToast(`档位 ${tkey} 暂无候选模型`, "err"); return; }
+      testTierBtn.disabled = true;
+      testTierBtn.textContent = "巡检中...";
+      try {
+        const res = await api("/api/test/tier", {
+          method: "POST",
+          body: {
+            target: state.target,
+            tier: tkey,
+            routing: state.doc.routing,
+            providers: state.doc.providers,
+          },
+        });
+        const map = {};
+        for (const item of (res.results || [])) {
+          map[`${item.provider}::${item.model}`] = item;
+        }
+        state.tierTestResults[tkey] = map;
+        const okCnt = (res.results || []).filter((x) => x.ok).length;
+        const totalCnt = (res.results || []).filter((x) => !x.skipped).length;
+        renderRoutingView();
+        showToast(`档位 ${tkey} 巡检完成：${okCnt}/${totalCnt} 可用`, okCnt > 0 ? "ok" : "err", 5000);
+      } catch (err) {
+        showToast("档位巡检失败: " + err.message, "err", 6000);
+      } finally {
+        testTierBtn.disabled = false;
+        testTierBtn.textContent = "⚡ 一键巡检本档位";
+      }
+    };
+    headRight.appendChild(testTierBtn);
+
+    if (!["low", "mid", "high"].includes(tkey)) {
+      const delTierBtn = document.createElement("button");
+      delTierBtn.className = "sm danger";
+      delTierBtn.textContent = "删除档位";
+      delTierBtn.onclick = () => {
+        delete tiers[tkey];
+        if (r.default_tier === tkey) r.default_tier = Object.keys(tiers)[0] || "low";
+        setDirty(true);
+        renderRoutingView();
+      };
+      headRight.appendChild(delTierBtn);
+    }
+
+    head.appendChild(headLeft);
+    head.appendChild(headRight);
+    card.appendChild(head);
+
+    // Candidates Table
+    const tw = document.createElement("div");
+    tw.className = "table-wrap";
+    const tbl = document.createElement("table");
+    tbl.innerHTML = `<thead><tr>
+      <th style="width:82px">优先级</th>
+      <th>来源提供商</th>
+      <th>模型 ID</th>
+      <th style="width:70px">启用</th>
+      <th style="width:96px">超时覆盖(s)</th>
+      <th>巡检状态</th>
+      <th style="width:155px">排序 / 删除</th>
+    </tr></thead>`;
+    const tb = document.createElement("tbody");
+    const testMap = state.tierTestResults[tkey] || {};
+
+    if (!tval.candidates.length) {
+      tb.innerHTML = `<tr><td colspan="7" class="empty">该档位暂未分配模型，可在下方选择不同提供商的模型混排加入。</td></tr>`;
+    } else {
+      tval.candidates.forEach((cand, idx) => {
+        const tr = document.createElement("tr");
+        const tdPrio = document.createElement("td");
+        const pill = document.createElement("span");
+        pill.className = "prio-pill" + (idx === 0 ? "" : " backup");
+        pill.textContent = idx === 0 ? "#1 首选" : `#${idx + 1} 备用`;
+        tdPrio.appendChild(pill);
+        tr.appendChild(tdPrio);
+
+        const tdProv = document.createElement("td");
+        const pObj = providers[cand.provider];
+        const provIdSpan = document.createElement("span");
+        provIdSpan.className = "mono";
+        provIdSpan.textContent = cand.provider;
+        tdProv.appendChild(provIdSpan);
+        tdProv.appendChild(document.createTextNode(" "));
+        const provMetaSpan = document.createElement("span");
+        if (pObj) {
+          provMetaSpan.className = "muted";
+          provMetaSpan.textContent = "(" + (pObj.name || cand.provider) + ")";
+        } else {
+          provMetaSpan.className = "warn-pill";
+          provMetaSpan.textContent = "未找到该提供商";
+        }
+        tdProv.appendChild(provMetaSpan);
+        tr.appendChild(tdProv);
+
+        const tdMod = document.createElement("td");
+        tdMod.className = "mono";
+        tdMod.textContent = cand.model;
+        tr.appendChild(tdMod);
+
+        const tdEn = document.createElement("td");
+        const enChk = document.createElement("input");
+        enChk.type = "checkbox";
+        enChk.checked = cand.enabled !== false;
+        enChk.onchange = () => { cand.enabled = enChk.checked; setDirty(true); };
+        tdEn.appendChild(enChk);
+        tr.appendChild(tdEn);
+
+        const tdTo = document.createElement("td");
+        const toIn = document.createElement("input");
+        toIn.type = "number";
+        toIn.className = "inline-input";
+        toIn.placeholder = "默认";
+        toIn.value = cand.timeout_sec != null ? cand.timeout_sec : "";
+        toIn.oninput = () => {
+          const n = Number(toIn.value);
+          if (toIn.value.trim() && n > 0) cand.timeout_sec = n;
+          else delete cand.timeout_sec;
+          setDirty(true);
+        };
+        tdTo.appendChild(toIn);
+        tr.appendChild(tdTo);
+
+        const tdStat = document.createElement("td");
+        const trRes = testMap[`${cand.provider}::${cand.model}`];
+        if (!trRes) {
+          tdStat.innerHTML = `<span class="muted">未巡检</span>`;
+        } else if (trRes.skipped) {
+          tdStat.innerHTML = `<span class="muted">已停用（跳过）</span>`;
+        } else if (trRes.ok) {
+          tdStat.innerHTML = `<span class="status-ok">可用 ${trRes.latency_ms}ms</span>`;
+        } else {
+          const errSpan = document.createElement("span");
+          errSpan.className = "status-err";
+          errSpan.textContent = "失败: " + String(trRes.error || "").slice(0, 48);
+          errSpan.title = String(trRes.error || "");
+          tdStat.appendChild(errSpan);
+        }
+        tr.appendChild(tdStat);
+
+        const tdAct = document.createElement("td");
+        const actWrap = document.createElement("div");
+        actWrap.className = "btn-row";
+        const upBtn = document.createElement("button");
+        upBtn.className = "sm";
+        upBtn.textContent = "↑";
+        upBtn.disabled = idx === 0;
+        upBtn.onclick = () => {
+          if (idx <= 0) return;
+          const tmp = tval.candidates[idx - 1];
+          tval.candidates[idx - 1] = tval.candidates[idx];
+          tval.candidates[idx] = tmp;
+          setDirty(true);
+          renderRoutingView();
+        };
+        const dnBtn = document.createElement("button");
+        dnBtn.className = "sm";
+        dnBtn.textContent = "↓";
+        dnBtn.disabled = idx >= tval.candidates.length - 1;
+        dnBtn.onclick = () => {
+          if (idx >= tval.candidates.length - 1) return;
+          const tmp = tval.candidates[idx + 1];
+          tval.candidates[idx + 1] = tval.candidates[idx];
+          tval.candidates[idx] = tmp;
+          setDirty(true);
+          renderRoutingView();
+        };
+        const delBtn = document.createElement("button");
+        delBtn.className = "sm danger";
+        delBtn.textContent = "移除";
+        delBtn.onclick = () => {
+          tval.candidates.splice(idx, 1);
+          setDirty(true);
+          renderRoutingView();
+        };
+        actWrap.appendChild(upBtn);
+        actWrap.appendChild(dnBtn);
+        actWrap.appendChild(delBtn);
+        tdAct.appendChild(actWrap);
+        tr.appendChild(tdAct);
+
+        tb.appendChild(tr);
+      });
+    }
+    tbl.appendChild(tb);
+    tw.appendChild(tbl);
+    card.appendChild(tw);
+
+    // Quick add candidate bar
+    const addBar = document.createElement("div");
+    addBar.className = "cand-add-bar";
+
+    const provSel = document.createElement("select");
+    provSel.style.width = "190px";
+    for (const pid of provIds) {
+      const o = document.createElement("option");
+      o.value = pid;
+      o.textContent = `${pid} (${providers[pid].name || pid})`;
+      provSel.appendChild(o);
+    }
+
+    const dlId = `dl_models_${tkey}`;
+    const dl = document.createElement("datalist");
+    dl.id = dlId;
+
+    const modelIn = document.createElement("input");
+    modelIn.type = "text";
+    modelIn.setAttribute("list", dlId);
+    modelIn.placeholder = "选择或输入该提供商下的模型 ID";
+    modelIn.style.width = "260px";
+
+    const refreshModelList = () => {
+      dl.innerHTML = "";
+      const mids = getKnownModelsForProvider(provSel.value);
+      for (const m of mids) {
+        const o = document.createElement("option");
+        o.value = m;
+        dl.appendChild(o);
+      }
+      if (mids.length && !modelIn.value) modelIn.value = mids[0];
+    };
+    provSel.onchange = () => { modelIn.value = ""; refreshModelList(); };
+    refreshModelList();
+
+    const addCandBtn = document.createElement("button");
+    addCandBtn.className = "sm primary";
+    addCandBtn.textContent = "+ 添加到该档位";
+    addCandBtn.onclick = () => {
+      const pid = provSel.value;
+      const mid = modelIn.value.trim();
+      if (!pid || !mid) { showToast("请选择提供商并填写模型 ID", "err"); return; }
+      if (tval.candidates.some((c) => c.provider === pid && c.model === mid)) {
+        showToast(`该档位已包含 ${pid}::${mid}`, "err");
+        return;
+      }
+      tval.candidates.push({ provider: pid, model: mid, enabled: true });
+      modelIn.value = "";
+      setDirty(true);
+      renderRoutingView();
+    };
+
+    addBar.appendChild(provSel);
+    addBar.appendChild(modelIn);
+    addBar.appendChild(dl);
+    addBar.appendChild(addCandBtn);
+    card.appendChild(addBar);
+    wrap.appendChild(card);
+  }
+}
+
 function renderProviderList() {
   const box = $("providerList");
   box.innerHTML = "";
@@ -606,6 +1105,7 @@ function renderProviderList() {
     div.onclick = () => {
       state.selectedPid = pid;
       state.probed = [];
+      switchView("providers");
       renderAll();
     };
     box.appendChild(div);
@@ -794,9 +1294,11 @@ function renderModelsTable() {
 function renderAll() {
   renderTargets();
   renderProviderList();
+  renderRoutingView();
   renderProviderForm();
   renderProbeTable();
   renderModelsTable();
+  switchView(state.activeView);
 }
 
 async function loadConfig(target) {
@@ -1118,6 +1620,30 @@ $("clearAllowedBtn").onclick = () => {
   renderProviderForm();
 };
 
+$("tabRoutingBtn").onclick = () => switchView("routing");
+$("tabProvidersBtn").onclick = () => switchView("providers");
+$("openRoutingAsideBtn").onclick = () => switchView("routing");
+
+$("rEnabled").onchange = () => { ensureRoutingDoc().enabled = $("rEnabled").checked; setDirty(true); renderRoutingView(); };
+$("rExplicitFailover").onchange = () => { ensureRoutingDoc().failover.explicit_model_failover = $("rExplicitFailover").checked; setDirty(true); };
+$("rRetryNet").onchange = () => { ensureRoutingDoc().failover.retry_on_network_error = $("rRetryNet").checked; setDirty(true); };
+$("rDefaultTier").onchange = () => { ensureRoutingDoc().default_tier = $("rDefaultTier").value; setDirty(true); renderRoutingView(); };
+$("rStrategy").onchange = () => { ensureRoutingDoc().strategy = $("rStrategy").value; setDirty(true); };
+$("rMaxAttempts").oninput = () => { ensureRoutingDoc().failover.max_attempts = Math.max(1, Math.min(16, Number($("rMaxAttempts").value) || 4)); setDirty(true); };
+$("rCooldownSec").oninput = () => { ensureRoutingDoc().failover.cooldown_sec = Math.max(0, Math.min(3600, Number($("rCooldownSec").value) || 0)); setDirty(true); };
+$("rRetryStatus").onchange = () => { ensureRoutingDoc().failover.retry_on_status = parseStatusCodes($("rRetryStatus").value); setDirty(true); };
+$("rRetryChannel").onchange = () => { ensureRoutingDoc().failover.retry_on_channel_error = parseStatusCodes($("rRetryChannel").value); setDirty(true); };
+$("addTierBtn").onclick = () => {
+  const key = ($("newTierKeyInput").value || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  if (!key) { showToast("请输入合法档位 ID（字母/数字/_/-）", "err"); return; }
+  const r = ensureRoutingDoc();
+  if (r.tiers[key]) { showToast("档位已存在: " + key, "err"); return; }
+  r.tiers[key] = { label: key, aliases: [], allow_auto_delegate: true, strategy: "", candidates: [] };
+  $("newTierKeyInput").value = "";
+  setDirty(true);
+  renderRoutingView();
+};
+
 bindFormInputs();
 loadConfig("").catch((err) => showToast("加载配置失败: " + err.message, "err", 6000));
 </script>
@@ -1302,6 +1828,95 @@ def create_ui_server(
                         extra_headers=draft.get("extra_headers") or {},
                     )
                     self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/test/tier":
+                    _tid, cfg_path = resolver.resolve(body.get("target"))
+                    existing = llm_worker._load_json_file(cfg_path, required=False)
+                    tier_key = str(body.get("tier") or "").strip()
+                    if not tier_key:
+                        raise ValueError("缺少 tier 参数")
+                    norm_existing = llm_worker.normalize_config_doc(existing)
+                    draft_routing = llm_worker.normalize_routing_config(
+                        body.get("routing") if isinstance(body.get("routing"), dict) else norm_existing.get("routing")
+                    )
+                    draft_providers = (
+                        body.get("providers")
+                        if isinstance(body.get("providers"), dict)
+                        else norm_existing.get("providers", {})
+                    )
+                    tier_data = draft_routing.get("tiers", {}).get(tier_key)
+                    if not isinstance(tier_data, dict):
+                        raise ValueError(f"未找到档位: {tier_key}")
+                    results: list[dict[str, Any]] = []
+                    for idx, cand in enumerate(tier_data.get("candidates") or []):
+                        c_pid = str(cand.get("provider") or "").strip()
+                        c_mid = str(cand.get("model") or "").strip()
+                        c_enabled = bool(cand.get("enabled", True))
+                        if not c_enabled:
+                            results.append({
+                                "index": idx,
+                                "provider": c_pid,
+                                "model": c_mid,
+                                "enabled": False,
+                                "skipped": True,
+                                "ok": False,
+                            })
+                            continue
+                        p_draft = draft_providers.get(c_pid)
+                        if not isinstance(p_draft, dict):
+                            results.append({
+                                "index": idx,
+                                "provider": c_pid,
+                                "model": c_mid,
+                                "enabled": True,
+                                "ok": False,
+                                "error": f"未找到提供商 `{c_pid}`",
+                            })
+                            continue
+                        base_url = str(p_draft.get("base_url") or "").strip()
+                        if not base_url:
+                            results.append({
+                                "index": idx,
+                                "provider": c_pid,
+                                "model": c_mid,
+                                "enabled": True,
+                                "ok": False,
+                                "error": f"提供商 `{c_pid}` 未配置 base_url",
+                            })
+                            continue
+                        try:
+                            key = _resolve_draft_key(p_draft, existing, c_pid)
+                            m_params = (p_draft.get("models") or {}).get(c_mid)
+                            t_sec = cand.get("timeout_sec") or p_draft.get("timeout_sec") or 25
+                            tres = llm_worker.test_model_connection(
+                                base_url,
+                                key,
+                                c_mid,
+                                params=m_params if isinstance(m_params, dict) else None,
+                                timeout_sec=min(int(t_sec), 45),
+                                extra_headers=p_draft.get("extra_headers") or {},
+                            )
+                            results.append({
+                                "index": idx,
+                                "provider": c_pid,
+                                "model": c_mid,
+                                "enabled": True,
+                                "ok": bool(tres.get("ok")),
+                                "latency_ms": tres.get("latency_ms"),
+                                "served_model": tres.get("served_model"),
+                                "error": tres.get("error") or "",
+                            })
+                        except Exception as exc:
+                            results.append({
+                                "index": idx,
+                                "provider": c_pid,
+                                "model": c_mid,
+                                "enabled": True,
+                                "ok": False,
+                                "error": str(exc),
+                            })
+                    self._send_json(HTTPStatus.OK, {"ok": True, "tier": tier_key, "results": results})
                     return
 
                 if parsed.path == "/api/shutdown":

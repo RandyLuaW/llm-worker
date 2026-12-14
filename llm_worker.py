@@ -59,6 +59,71 @@ DEFAULT_MODEL_TIERS: dict[str, dict[str, Any]] = {
     "high_cost_strong_capability": {"label": "高价 · 强能力（默认不下放）", "models": []},
 }
 
+DEFAULT_ROUTING_TIERS: dict[str, dict[str, Any]] = {
+    "low": {
+        "label": "低价 · 轻量任务（默认）",
+        "aliases": ["low_cost_medium_capability"],
+        "allow_auto_delegate": True,
+        "strategy": "",
+        "candidates": [],
+    },
+    "mid": {
+        "label": "中价 · 中等任务",
+        "aliases": ["mid_cost_medium_capability"],
+        "allow_auto_delegate": True,
+        "strategy": "",
+        "candidates": [],
+    },
+    "high": {
+        "label": "高价 · 强能力（默认不下放）",
+        "aliases": ["high_cost_strong_capability"],
+        "allow_auto_delegate": False,
+        "strategy": "",
+        "candidates": [],
+    },
+}
+
+DEFAULT_FAILOVER_CONFIG: dict[str, Any] = {
+    "explicit_model_failover": False,
+    "retry_on_status": [408, 429, 500, 502, 503, 504],
+    "retry_on_channel_error": [401, 402, 403, 404],
+    "retry_on_network_error": True,
+    "max_attempts": 4,
+    "cooldown_sec": 60,
+}
+
+VALID_ROUTING_STRATEGIES = ("priority_failover", "round_robin")
+
+
+class ProviderCallError(RuntimeError):
+    """Structured error raised when invoking an upstream provider endpoint fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        kind: str = "unknown",
+        provider_id: str = "",
+        model_id: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.kind = kind
+        self.provider_id = provider_id
+        self.model_id = model_id
+
+
+def split_provider_model(spec: str | None) -> tuple[str | None, str]:
+    """Parse optional `provider::model` syntax without clashing with `/` or `:` model IDs."""
+    raw = (spec or "").strip()
+    if not raw:
+        return (None, "")
+    if "::" in raw:
+        prov, mod = raw.split("::", 1)
+        return (prov.strip() or None, mod.strip())
+    return (None, raw)
+
 DEFAULT_AUDIT_CHECKLIST = [
     "边界条件与空值/越界/除零/空集合处理缺陷",
     "静默失败（裸 except/吞异常/错误未返回或缺少上下文）",
@@ -109,6 +174,119 @@ class ModelParams:
 
 
 @dataclass(frozen=True)
+class RouteCandidate:
+    provider: str
+    model: str
+    enabled: bool = True
+    timeout_sec: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "provider": self.provider,
+            "model": self.model,
+            "enabled": self.enabled,
+        }
+        if self.timeout_sec is not None:
+            out["timeout_sec"] = self.timeout_sec
+        return out
+
+
+@dataclass(frozen=True)
+class RoutingTier:
+    key: str
+    label: str
+    aliases: tuple[str, ...] = ()
+    allow_auto_delegate: bool = True
+    strategy: str = ""
+    candidates: tuple[RouteCandidate, ...] = ()
+
+    def enabled_candidates(self) -> tuple[RouteCandidate, ...]:
+        return tuple(c for c in self.candidates if c.enabled and c.provider and c.model)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "aliases": list(self.aliases),
+            "allow_auto_delegate": self.allow_auto_delegate,
+            "strategy": self.strategy,
+            "candidates": [c.to_dict() for c in self.candidates],
+        }
+
+
+@dataclass(frozen=True)
+class FailoverPolicy:
+    explicit_model_failover: bool = False
+    retry_on_status: tuple[int, ...] = (408, 429, 500, 502, 503, 504)
+    retry_on_channel_error: tuple[int, ...] = (401, 402, 403, 404)
+    retry_on_network_error: bool = True
+    max_attempts: int = 4
+    cooldown_sec: int = 60
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "explicit_model_failover": self.explicit_model_failover,
+            "retry_on_status": list(self.retry_on_status),
+            "retry_on_channel_error": list(self.retry_on_channel_error),
+            "retry_on_network_error": self.retry_on_network_error,
+            "max_attempts": self.max_attempts,
+            "cooldown_sec": self.cooldown_sec,
+        }
+
+
+@dataclass(frozen=True)
+class RoutingConfig:
+    enabled: bool = False
+    default_tier: str = "low"
+    strategy: str = "priority_failover"
+    failover: FailoverPolicy = FailoverPolicy()
+    tiers: tuple[RoutingTier, ...] = ()
+
+    def find_tier(self, tier_name: str | None) -> RoutingTier | None:
+        key = (tier_name or "").strip().lower()
+        if not key:
+            return None
+        for t in self.tiers:
+            if t.key.lower() == key:
+                return t
+            if any(a.lower() == key for a in t.aliases):
+                return t
+        return None
+
+    def find_tiers_containing(
+        self,
+        provider_id: str | None,
+        model_id: str,
+    ) -> list[tuple[RoutingTier, int]]:
+        clean_model = (model_id or "").strip()
+        clean_pid = (provider_id or "").strip()
+        if not clean_model:
+            return []
+        exact: list[tuple[RoutingTier, int]] = []
+        by_model: list[tuple[RoutingTier, int]] = []
+        for t in self.tiers:
+            enabled = t.enabled_candidates()
+            for idx, cand in enumerate(enabled):
+                if cand.model != clean_model:
+                    continue
+                if clean_pid and cand.provider == clean_pid:
+                    exact.append((t, idx))
+                    break
+                if not clean_pid:
+                    by_model.append((t, idx))
+                    break
+        return exact if exact else by_model
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "default_tier": self.default_tier,
+            "strategy": self.strategy,
+            "failover": self.failover.to_dict(),
+            "tiers": {t.key: t.to_dict() for t in self.tiers},
+        }
+
+
+@dataclass(frozen=True)
 class WorkerConfig:
     base_url: str
     api_key: str
@@ -123,11 +301,24 @@ class WorkerConfig:
     extra_headers: tuple[tuple[str, str], ...] = ()
     model_params: tuple[tuple[str, ModelParams], ...] = ()
     max_mcp_response_chars: int = 4500
+    routing: RoutingConfig | None = None
+    providers_snapshot: tuple[tuple[str, dict[str, Any]], ...] = ()
+    default_tier: str | None = None
+    failover_override: bool | None = None
+    explicit_provider: bool = False
+    explicit_model: bool = False
+    explicit_endpoint: bool = False
 
     def get_model_params(self, model_id: str) -> ModelParams | None:
         for mid, mp in self.model_params:
             if mid == model_id:
                 return mp
+        return None
+
+    def get_provider_snapshot(self, provider_id: str) -> dict[str, Any] | None:
+        for pid, pdata in self.providers_snapshot:
+            if pid == provider_id:
+                return pdata
         return None
 
 
@@ -314,12 +505,200 @@ def normalize_provider_config(pid: str, raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_status_codes(raw: Any, default_codes: list[int]) -> list[int]:
+    if not isinstance(raw, list):
+        return list(default_codes)
+    out: list[int] = []
+    for item in raw:
+        try:
+            code = int(item)
+        except (TypeError, ValueError):
+            continue
+        if 100 <= code <= 599 and code not in out:
+            out.append(code)
+    return out
+
+
+def normalize_routing_config(raw: Any) -> dict[str, Any]:
+    """Normalize upper-level cross-provider routing & failover configuration."""
+    r = raw if isinstance(raw, dict) else {}
+    enabled = bool(r.get("enabled", False))
+    strategy = str(r.get("strategy") or "priority_failover").strip()
+    if strategy not in VALID_ROUTING_STRATEGIES:
+        strategy = "priority_failover"
+
+    raw_fo = r.get("failover") if isinstance(r.get("failover"), dict) else {}
+    max_attempts = _coerce_optional_int(raw_fo.get("max_attempts"))
+    if max_attempts is None:
+        max_attempts = int(DEFAULT_FAILOVER_CONFIG["max_attempts"])
+    max_attempts = max(1, min(16, max_attempts))
+
+    cooldown_sec = _coerce_optional_int(raw_fo.get("cooldown_sec"))
+    if cooldown_sec is None:
+        cooldown_sec = int(DEFAULT_FAILOVER_CONFIG["cooldown_sec"])
+    cooldown_sec = max(0, min(3600, cooldown_sec))
+
+    failover = {
+        "explicit_model_failover": bool(
+            raw_fo.get("explicit_model_failover", DEFAULT_FAILOVER_CONFIG["explicit_model_failover"])
+        ),
+        "retry_on_status": _normalize_status_codes(
+            raw_fo.get("retry_on_status"),
+            list(DEFAULT_FAILOVER_CONFIG["retry_on_status"]),
+        ),
+        "retry_on_channel_error": _normalize_status_codes(
+            raw_fo.get("retry_on_channel_error"),
+            list(DEFAULT_FAILOVER_CONFIG["retry_on_channel_error"]),
+        ),
+        "retry_on_network_error": bool(
+            raw_fo.get("retry_on_network_error", DEFAULT_FAILOVER_CONFIG["retry_on_network_error"])
+        ),
+        "max_attempts": max_attempts,
+        "cooldown_sec": cooldown_sec,
+    }
+
+    raw_tiers = r.get("tiers") if isinstance(r.get("tiers"), dict) else {}
+    tiers_out: dict[str, dict[str, Any]] = {}
+
+    ordered_keys: list[str] = list(DEFAULT_ROUTING_TIERS.keys())
+    for k in raw_tiers.keys():
+        sk = str(k).strip()
+        if sk and sk not in ordered_keys:
+            ordered_keys.append(sk)
+
+    for tkey in ordered_keys:
+        base_def = DEFAULT_ROUTING_TIERS.get(tkey)
+        raw_t = raw_tiers.get(tkey)
+        if not isinstance(raw_t, dict):
+            if base_def is not None:
+                tiers_out[tkey] = {
+                    "label": str(base_def["label"]),
+                    "aliases": list(base_def["aliases"]),
+                    "allow_auto_delegate": bool(base_def["allow_auto_delegate"]),
+                    "strategy": str(base_def.get("strategy") or ""),
+                    "candidates": [],
+                }
+            continue
+
+        default_label = str(base_def["label"]) if base_def else tkey
+        default_aliases = list(base_def["aliases"]) if base_def else []
+        default_auto = bool(base_def["allow_auto_delegate"]) if base_def else True
+
+        raw_aliases = raw_t.get("aliases")
+        aliases: list[str] = []
+        if isinstance(raw_aliases, list):
+            for a in raw_aliases:
+                sa = str(a).strip()
+                if sa and sa not in aliases:
+                    aliases.append(sa)
+        for a in default_aliases:
+            if a not in aliases:
+                aliases.append(a)
+
+        t_strat = str(raw_t.get("strategy") or "").strip()
+        if t_strat and t_strat not in VALID_ROUTING_STRATEGIES:
+            t_strat = ""
+
+        cands_out: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        raw_cands = raw_t.get("candidates")
+        if isinstance(raw_cands, list):
+            for item in raw_cands:
+                if isinstance(item, str):
+                    p_part, m_part = split_provider_model(item)
+                    if not p_part or not m_part:
+                        continue
+                    c_dict: dict[str, Any] = {"provider": p_part, "model": m_part, "enabled": True}
+                elif isinstance(item, dict):
+                    p_part = str(item.get("provider") or "").strip()
+                    m_part = str(item.get("model") or "").strip()
+                    if not p_part or not m_part:
+                        continue
+                    c_dict = {
+                        "provider": p_part,
+                        "model": m_part,
+                        "enabled": bool(item.get("enabled", True)),
+                    }
+                    t_ov = _coerce_optional_int(item.get("timeout_sec"))
+                    if t_ov is not None and t_ov > 0:
+                        c_dict["timeout_sec"] = max(5, min(600, t_ov))
+                else:
+                    continue
+                pair = (c_dict["provider"], c_dict["model"])
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                cands_out.append(c_dict)
+
+        tiers_out[tkey] = {
+            "label": str(raw_t.get("label") or default_label).strip() or default_label,
+            "aliases": aliases,
+            "allow_auto_delegate": bool(raw_t.get("allow_auto_delegate", default_auto)),
+            "strategy": t_strat,
+            "candidates": cands_out,
+        }
+
+    default_tier = str(r.get("default_tier") or "low").strip()
+    if default_tier not in tiers_out:
+        default_tier = "low" if "low" in tiers_out else next(iter(tiers_out.keys()))
+
+    return {
+        "enabled": enabled,
+        "default_tier": default_tier,
+        "strategy": strategy,
+        "failover": failover,
+        "tiers": tiers_out,
+    }
+
+
+def _routing_dict_to_config(raw: Any) -> RoutingConfig:
+    norm = normalize_routing_config(raw)
+    fo = norm["failover"]
+    policy = FailoverPolicy(
+        explicit_model_failover=bool(fo["explicit_model_failover"]),
+        retry_on_status=tuple(int(x) for x in fo["retry_on_status"]),
+        retry_on_channel_error=tuple(int(x) for x in fo["retry_on_channel_error"]),
+        retry_on_network_error=bool(fo["retry_on_network_error"]),
+        max_attempts=int(fo["max_attempts"]),
+        cooldown_sec=int(fo["cooldown_sec"]),
+    )
+    tiers_list: list[RoutingTier] = []
+    for tkey, tval in norm["tiers"].items():
+        cands = tuple(
+            RouteCandidate(
+                provider=c["provider"],
+                model=c["model"],
+                enabled=bool(c.get("enabled", True)),
+                timeout_sec=c.get("timeout_sec"),
+            )
+            for c in tval.get("candidates") or []
+        )
+        tiers_list.append(
+            RoutingTier(
+                key=tkey,
+                label=str(tval.get("label") or tkey),
+                aliases=tuple(tval.get("aliases") or ()),
+                allow_auto_delegate=bool(tval.get("allow_auto_delegate", True)),
+                strategy=str(tval.get("strategy") or ""),
+                candidates=cands,
+            )
+        )
+    return RoutingConfig(
+        enabled=bool(norm["enabled"]),
+        default_tier=str(norm["default_tier"]),
+        strategy=str(norm["strategy"]),
+        failover=policy,
+        tiers=tuple(tiers_list),
+    )
+
+
 def normalize_config_doc(raw: dict[str, Any] | None) -> dict[str, Any]:
-    """Convert v1 flat config or v2 multi-provider config into canonical v2 document."""
+    """Convert v1 flat config, v2 multi-provider config, or v3 routing config into canonical v3 document."""
     if not isinstance(raw, dict) or not raw:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "active_provider": "default",
+            "routing": normalize_routing_config(None),
             "providers": {"default": normalize_provider_config("default", {"name": "默认提供商"})},
         }
     if isinstance(raw.get("providers"), dict) and raw["providers"]:
@@ -335,15 +714,17 @@ def normalize_config_doc(raw: dict[str, Any] | None) -> dict[str, Any]:
         if active not in providers:
             active = next(iter(providers.keys()))
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "active_provider": active,
+            "routing": normalize_routing_config(raw.get("routing")),
             "providers": providers,
         }
     p_data = dict(raw)
     p_data.setdefault("name", "默认提供商")
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "active_provider": "default",
+        "routing": normalize_routing_config(raw.get("routing")),
         "providers": {"default": normalize_provider_config("default", p_data)},
     }
 
@@ -424,19 +805,26 @@ def resolve_provider_api_key(
     fallback_key: str = "",
     fallback_key_file: str = "",
     required: bool = True,
+    use_global_env: bool = True,
 ) -> str:
     """Resolve API key using standard precedence: explicit > env > inline > key_file."""
     env_key_name = (api_key_env or "LLM_WORKER_API_KEY").strip()
+    global_env_key = os.environ.get("LLM_WORKER_API_KEY", "").strip() if use_global_env else ""
+    specific_env_key = ""
+    if env_key_name:
+        if env_key_name != "LLM_WORKER_API_KEY" or use_global_env:
+            specific_env_key = os.environ.get(env_key_name, "").strip()
     resolved_key = (
         (api_key or "").strip()
-        or (os.environ.get(env_key_name, "") if env_key_name else "").strip()
-        or os.environ.get("LLM_WORKER_API_KEY", "").strip()
+        or specific_env_key
+        or global_env_key
         or (fallback_key or "").strip()
     )
     if not resolved_key:
+        global_kf = os.environ.get("LLM_WORKER_KEY_FILE", "").strip() if use_global_env else ""
         kf_raw = (
             (key_file or "").strip()
-            or os.environ.get("LLM_WORKER_KEY_FILE", "").strip()
+            or global_kf
             or (fallback_key_file or "").strip()
         )
         if kf_raw:
@@ -451,82 +839,113 @@ def resolve_provider_api_key(
     return resolved_key
 
 
-def resolve_config(
-    *,
-    provider: str | None = None,
-    model: str | None = None,
-    base_url: str | None = None,
-    api_key: str | None = None,
-    key_file: str | None = None,
-    timeout_sec: int | None = None,
-    require_model: bool = True,
-) -> WorkerConfig:
-    """Resolve config with precedence: explicit args > env > user config > skill default config."""
-    skill_cfg = _load_json_file(DEFAULT_CONFIG_PATH, required=False)
-    user_cfg = _load_json_file(USER_CONFIG_PATH, required=False)
+def _extract_all_providers(raw_cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw_cfg, dict) or not raw_cfg:
+        return {}
+    if isinstance(raw_cfg.get("providers"), dict):
+        return {
+            str(k).strip(): v
+            for k, v in raw_cfg["providers"].items()
+            if str(k).strip() and isinstance(v, dict)
+        }
+    return {"default": dict(raw_cfg)}
 
-    requested_provider = (provider or "").strip() or os.environ.get("LLM_WORKER_PROVIDER", "").strip() or None
-    if requested_provider:
-        u_pid, user_prov = _extract_provider_view(user_cfg, requested_provider)
-        s_pid, skill_prov = _extract_provider_view(skill_cfg, requested_provider)
-        if not user_prov and not skill_prov:
-            known: set[str] = set()
-            for raw_doc in (skill_cfg, user_cfg):
-                if isinstance(raw_doc.get("providers"), dict):
-                    known.update(str(k) for k in raw_doc["providers"].keys())
-                elif raw_doc:
-                    known.add("default")
-            raise ValueError(
-                f"未找到名为 `{requested_provider}` 的提供商配置；可用提供商: {', '.join(sorted(known)) or '(无)'}"
-            )
-        active_pid = requested_provider
-    else:
-        u_pid, user_prov = _extract_provider_view(user_cfg, None)
-        s_pid, skill_prov = _extract_provider_view(skill_cfg, u_pid if user_prov else None)
-        active_pid = u_pid if user_prov else s_pid
 
+def _merge_provider_dict(skill_prov: dict[str, Any], user_prov: dict[str, Any]) -> dict[str, Any]:
     merged: dict[str, Any] = {**skill_prov, **user_prov}
     merged_models: dict[str, Any] = {}
     if isinstance(skill_prov.get("models"), dict):
         merged_models.update(skill_prov["models"])
     if isinstance(user_prov.get("models"), dict):
         merged_models.update(user_prov["models"])
-
-    merged_headers = {
+    merged["models"] = merged_models
+    merged["extra_headers"] = {
         **_normalize_extra_headers(skill_prov.get("extra_headers")),
         **_normalize_extra_headers(user_prov.get("extra_headers")),
     }
+    return merged
 
-    raw_url = (
-        (base_url or "").strip()
-        or os.environ.get("LLM_WORKER_BASE_URL", "").strip()
-        or str(merged.get("base_url") or "").strip()
-    )
+
+def _build_providers_snapshot(
+    skill_cfg: dict[str, Any],
+    user_cfg: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    s_all = _extract_all_providers(skill_cfg)
+    u_all = _extract_all_providers(user_cfg)
+    all_pids: list[str] = list(u_all.keys())
+    for k in s_all.keys():
+        if k not in all_pids:
+            all_pids.append(k)
+    snapshot: dict[str, dict[str, Any]] = {}
+    for pid in all_pids:
+        s_prov = s_all.get(pid) or {}
+        u_prov = u_all.get(pid) or {}
+        merged = _merge_provider_dict(s_prov, u_prov)
+        merged["_skill_prov"] = s_prov
+        merged["_user_prov"] = u_prov
+        snapshot[pid] = merged
+    return snapshot
+
+
+def _resolve_routing_from_docs(skill_cfg: dict[str, Any], user_cfg: dict[str, Any]) -> RoutingConfig:
+    if isinstance(user_cfg, dict) and isinstance(user_cfg.get("routing"), dict):
+        return _routing_dict_to_config(user_cfg["routing"])
+    if isinstance(skill_cfg, dict) and isinstance(skill_cfg.get("routing"), dict):
+        return _routing_dict_to_config(skill_cfg["routing"])
+    return _routing_dict_to_config(None)
+
+
+def _instantiate_provider_config(
+    pid: str,
+    merged: dict[str, Any],
+    *,
+    model_override: str | None = None,
+    base_url_override: str | None = None,
+    api_key_override: str | None = None,
+    key_file_override: str | None = None,
+    timeout_override: int | None = None,
+    require_model: bool = True,
+    use_global_env: bool = True,
+    routing: RoutingConfig | None = None,
+    providers_snapshot_tuple: tuple[tuple[str, dict[str, Any]], ...] = (),
+    default_tier: str | None = None,
+    failover_override: bool | None = None,
+    explicit_provider: bool = False,
+    explicit_model: bool = False,
+    explicit_endpoint: bool = False,
+) -> WorkerConfig:
+    user_prov = merged.get("_user_prov") if isinstance(merged.get("_user_prov"), dict) else merged
+    skill_prov = merged.get("_skill_prov") if isinstance(merged.get("_skill_prov"), dict) else {}
+
+    env_url = os.environ.get("LLM_WORKER_BASE_URL", "").strip() if use_global_env else ""
+    raw_url = (base_url_override or "").strip() or env_url or str(merged.get("base_url") or "").strip()
     if not raw_url:
         raise ValueError(
-            "未配置 base_url：请设置环境变量 LLM_WORKER_BASE_URL、传入 --base-url，"
+            f"提供商 `{pid}` 未配置 base_url：请设置环境变量 LLM_WORKER_BASE_URL、传入 --base-url，"
             "或运行 `llm_worker.py ui` 在可视化界面中配置"
         )
     resolved_url = _validate_base_url(raw_url)
     allowed_models = _resolve_whitelist(resolved_url, user_prov, skill_prov)
 
+    env_model = os.environ.get("LLM_WORKER_MODEL", "").strip() if use_global_env else ""
     resolved_model = (
-        (model or "").strip()
-        or os.environ.get("LLM_WORKER_MODEL", "").strip()
+        (model_override or "").strip()
+        or env_model
         or str(merged.get("default_model") or "").strip()
     )
     if not resolved_model and require_model:
         raise ValueError(
-            "未配置模型：请在调用时传 --model、设置环境变量 LLM_WORKER_MODEL，"
+            "未配置模型：请在调用时传 --model、--tier、设置环境变量 LLM_WORKER_MODEL，"
             "或在配置文件中填写 default_model"
         )
     if resolved_model:
         _enforce_allowed_model(resolved_model, allowed_models)
 
+    env_timeout = os.environ.get("LLM_WORKER_TIMEOUT_SEC") if use_global_env else None
     resolved_timeout = int(
-        timeout_sec
-        if timeout_sec is not None
-        else (os.environ.get("LLM_WORKER_TIMEOUT_SEC") or merged.get("timeout_sec") or 120)
+        timeout_override
+        if timeout_override is not None
+        else (env_timeout or merged.get("timeout_sec") or 120)
     )
     if resolved_timeout <= 0:
         raise ValueError(f"timeout_sec 必须大于 0，当前为 {resolved_timeout}")
@@ -537,19 +956,22 @@ def resolve_config(
     max_mcp_chars = max(1000, min(32000, int(raw_mcp_chars)))
 
     resolved_key = resolve_provider_api_key(
-        api_key=api_key,
-        key_file=key_file,
+        api_key=api_key_override,
+        key_file=key_file_override,
         api_key_env=str(merged.get("api_key_env") or "LLM_WORKER_API_KEY"),
         fallback_key=str(merged.get("api_key") or ""),
         fallback_key_file=str(merged.get("api_key_file") or ""),
         required=True,
+        use_global_env=use_global_env,
     )
 
+    merged_models = merged.get("models") if isinstance(merged.get("models"), dict) else {}
     model_params_tuple = tuple(
         (str(mid).strip(), normalize_model_params(mval))
         for mid, mval in merged_models.items()
         if str(mid).strip()
     )
+    merged_headers = _normalize_extra_headers(merged.get("extra_headers"))
 
     return WorkerConfig(
         base_url=resolved_url,
@@ -560,11 +982,166 @@ def resolve_config(
         max_concurrency=max_conc,
         max_file_bytes=max_bytes,
         model_tiers=_normalize_model_tiers(merged.get("model_tiers")),
-        provider_id=active_pid,
-        provider_name=str(merged.get("name") or active_pid),
+        provider_id=pid,
+        provider_name=str(merged.get("name") or pid),
         extra_headers=tuple(merged_headers.items()),
         model_params=model_params_tuple,
         max_mcp_response_chars=max_mcp_chars,
+        routing=routing,
+        providers_snapshot=providers_snapshot_tuple,
+        default_tier=default_tier,
+        failover_override=failover_override,
+        explicit_provider=explicit_provider,
+        explicit_model=explicit_model,
+        explicit_endpoint=explicit_endpoint,
+    )
+
+
+def resolve_config(
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    tier: str | None = None,
+    allow_failover: bool | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    key_file: str | None = None,
+    timeout_sec: int | None = None,
+    require_model: bool = True,
+) -> WorkerConfig:
+    """Resolve config with precedence: explicit args > env > user config > skill default config."""
+    skill_cfg = _load_json_file(DEFAULT_CONFIG_PATH, required=False)
+    user_cfg = _load_json_file(USER_CONFIG_PATH, required=False)
+
+    routing_cfg = _resolve_routing_from_docs(skill_cfg, user_cfg)
+    providers_snapshot = _build_providers_snapshot(skill_cfg, user_cfg)
+    snapshot_tuple = tuple(providers_snapshot.items())
+
+    raw_model_in = (model or "").strip() or os.environ.get("LLM_WORKER_MODEL", "").strip()
+    spec_pid, clean_model_in = split_provider_model(raw_model_in)
+    explicit_model_flag = bool(clean_model_in)
+
+    requested_provider = (
+        (provider or "").strip()
+        or spec_pid
+        or os.environ.get("LLM_WORKER_PROVIDER", "").strip()
+        or None
+    )
+    explicit_provider_flag = bool(requested_provider)
+    explicit_endpoint_flag = bool(
+        (base_url or "").strip()
+        or os.environ.get("LLM_WORKER_BASE_URL", "").strip()
+        or (api_key or "").strip()
+        or (key_file or "").strip()
+    )
+
+    requested_tier = (tier or "").strip() or os.environ.get("LLM_WORKER_TIER", "").strip() or None
+
+    use_tier_routing = False
+    resolved_tier_name: str | None = None
+    if requested_tier:
+        resolved_tier_name = requested_tier
+        if routing_cfg.find_tier(requested_tier) is not None and not explicit_endpoint_flag:
+            use_tier_routing = True
+    elif (
+        routing_cfg.enabled
+        and not explicit_provider_flag
+        and not explicit_model_flag
+        and not explicit_endpoint_flag
+    ):
+        resolved_tier_name = routing_cfg.default_tier
+        use_tier_routing = True
+
+    if use_tier_routing and resolved_tier_name:
+        tier_obj = routing_cfg.find_tier(resolved_tier_name)
+        if tier_obj is not None:
+            enabled_cands = tier_obj.enabled_candidates()
+            if enabled_cands:
+                last_err: Exception | None = None
+                for cand in enabled_cands:
+                    p_data = providers_snapshot.get(cand.provider)
+                    if not p_data:
+                        last_err = ValueError(f"档位 `{tier_obj.key}` 引用了不存在的提供商 `{cand.provider}`")
+                        continue
+                    try:
+                        return _instantiate_provider_config(
+                            cand.provider,
+                            p_data,
+                            model_override=cand.model,
+                            timeout_override=timeout_sec if timeout_sec is not None else cand.timeout_sec,
+                            require_model=require_model,
+                            use_global_env=False,
+                            routing=routing_cfg,
+                            providers_snapshot_tuple=snapshot_tuple,
+                            default_tier=tier_obj.key,
+                            failover_override=allow_failover,
+                            explicit_provider=False,
+                            explicit_model=False,
+                            explicit_endpoint=False,
+                        )
+                    except Exception as exc:
+                        last_err = exc
+                        continue
+                if require_model and last_err is not None:
+                    raise last_err
+
+    if requested_provider:
+        u_pid, user_prov = _extract_provider_view(user_cfg, requested_provider)
+        s_pid, skill_prov = _extract_provider_view(skill_cfg, requested_provider)
+        if not user_prov and not skill_prov:
+            known = set(providers_snapshot.keys())
+            raise ValueError(
+                f"未找到名为 `{requested_provider}` 的提供商配置；可用提供商: {', '.join(sorted(known)) or '(无)'}"
+            )
+        active_pid = requested_provider
+    else:
+        u_pid, user_prov = _extract_provider_view(user_cfg, None)
+        s_pid, skill_prov = _extract_provider_view(skill_cfg, u_pid if user_prov else None)
+        active_pid = u_pid if user_prov else s_pid
+
+        if explicit_model_flag and not explicit_endpoint_flag and providers_snapshot:
+            cur_merged = providers_snapshot.get(active_pid) or _merge_provider_dict(skill_prov, user_prov)
+            cur_known = set((cur_merged.get("models") or {}).keys())
+            if cur_merged.get("default_model"):
+                cur_known.add(str(cur_merged["default_model"]).strip())
+            cur_known.update(str(x).strip() for x in (cur_merged.get("allowed_models") or []))
+            if clean_model_in not in cur_known:
+                matches: list[str] = []
+                for pid_k, p_dict in providers_snapshot.items():
+                    p_known = set((p_dict.get("models") or {}).keys())
+                    if p_dict.get("default_model"):
+                        p_known.add(str(p_dict["default_model"]).strip())
+                    p_known.update(str(x).strip() for x in (p_dict.get("allowed_models") or []))
+                    if clean_model_in in p_known:
+                        matches.append(pid_k)
+                if len(matches) == 1:
+                    active_pid = matches[0]
+                    user_prov = (providers_snapshot[active_pid].get("_user_prov") or {})
+                    skill_prov = (providers_snapshot[active_pid].get("_skill_prov") or {})
+
+    merged = providers_snapshot.get(active_pid) or _merge_provider_dict(skill_prov, user_prov)
+    if "_user_prov" not in merged:
+        merged = dict(merged)
+        merged["_user_prov"] = user_prov
+        merged["_skill_prov"] = skill_prov
+
+    return _instantiate_provider_config(
+        active_pid,
+        merged,
+        model_override=clean_model_in or None,
+        base_url_override=base_url,
+        api_key_override=api_key,
+        key_file_override=key_file,
+        timeout_override=timeout_sec,
+        require_model=require_model,
+        use_global_env=True,
+        routing=routing_cfg,
+        providers_snapshot_tuple=snapshot_tuple,
+        default_tier=resolved_tier_name,
+        failover_override=allow_failover,
+        explicit_provider=explicit_provider_flag,
+        explicit_model=explicit_model_flag,
+        explicit_endpoint=explicit_endpoint_flag,
     )
 
 
@@ -621,19 +1198,35 @@ def _http_request_json(
             hint = "（请核对 API key / api_key_file 配置）"
         elif exc.code == 429:
             hint = "（触发上游限流，请降低并发或换模型）"
-        raise RuntimeError(f"HTTP {exc.code} 请求 {path} 失败{hint}: {err_body}") from exc
+        raise ProviderCallError(
+            f"HTTP {exc.code} 请求 {path} 失败{hint}: {err_body}",
+            status_code=exc.code,
+            kind="http",
+        ) from exc
     except urllib.error.URLError as exc:
         extra = ""
         if _is_loopback_url(url):
             extra = "；请确认本地网关已启动且 base_url 可达"
-        raise RuntimeError(f"无法连接到 {url}: {exc.reason}{extra}") from exc
+        raise ProviderCallError(
+            f"无法连接到 {url}: {exc.reason}{extra}",
+            status_code=None,
+            kind="network",
+        ) from exc
     except TimeoutError as exc:
-        raise RuntimeError(f"请求 {url} 超时（>{timeout_sec}s）") from exc
+        raise ProviderCallError(
+            f"请求 {url} 超时（>{timeout_sec}s）",
+            status_code=None,
+            kind="timeout",
+        ) from exc
 
     try:
         return json.loads(raw)
     except Exception as exc:
-        raise RuntimeError(f"接口 {path} 返回了非 JSON 内容: {raw[:240]}") from exc
+        raise ProviderCallError(
+            f"接口 {path} 返回了非 JSON 内容: {raw[:240]}",
+            status_code=None,
+            kind="invalid_response",
+        ) from exc
 
 
 def http_json(
@@ -708,17 +1301,290 @@ def _build_chat_payload(
     return body
 
 
-def chat_completion(
+# Process-local in-memory routing cooldown & round-robin cursors (never written to disk).
+_ROUTING_LOCK = threading.Lock()
+_HEALTH_COOLDOWN: dict[tuple[str, str], tuple[float, float, str]] = {}
+_RR_CURSORS: dict[str, int] = {}
+
+
+def reset_routing_state() -> None:
+    """Clear process-local circuit-breaker cooldowns and round-robin cursors."""
+    with _ROUTING_LOCK:
+        _HEALTH_COOLDOWN.clear()
+        _RR_CURSORS.clear()
+
+
+def get_routing_health_snapshot() -> dict[str, dict[str, Any]]:
+    """Return currently cooling (provider::model) entries in this process."""
+    now = time.monotonic()
+    snap: dict[str, dict[str, Any]] = {}
+    with _ROUTING_LOCK:
+        expired: list[tuple[str, str]] = []
+        for key, (until_ts, _marked_ts, reason) in _HEALTH_COOLDOWN.items():
+            rem = until_ts - now
+            if rem <= 0:
+                expired.append(key)
+            else:
+                snap[f"{key[0]}::{key[1]}"] = {
+                    "provider": key[0],
+                    "model": key[1],
+                    "cooldown_remaining_sec": round(rem, 1),
+                    "reason": reason,
+                }
+        for key in expired:
+            _HEALTH_COOLDOWN.pop(key, None)
+    return snap
+
+
+def _get_cooldown_info(provider_id: str, model_id: str, now: float) -> tuple[bool, float, float, str]:
+    key = (provider_id, model_id)
+    with _ROUTING_LOCK:
+        rec = _HEALTH_COOLDOWN.get(key)
+        if not rec:
+            return (False, 0.0, 0.0, "")
+        until_ts, marked_ts, reason = rec
+        if until_ts <= now:
+            _HEALTH_COOLDOWN.pop(key, None)
+            return (False, 0.0, 0.0, "")
+        return (True, until_ts - now, marked_ts, reason)
+
+
+def _mark_cooldown(provider_id: str, model_id: str, cooldown_sec: int, reason: str) -> None:
+    if cooldown_sec <= 0:
+        return
+    now = time.monotonic()
+    with _ROUTING_LOCK:
+        _HEALTH_COOLDOWN[(provider_id, model_id)] = (now + cooldown_sec, now, reason[:240])
+
+
+def _clear_cooldown(provider_id: str, model_id: str) -> None:
+    with _ROUTING_LOCK:
+        _HEALTH_COOLDOWN.pop((provider_id, model_id), None)
+
+
+def _should_failover(exc: Exception, policy: FailoverPolicy) -> tuple[bool, int]:
+    """Return (should_retry_next_candidate, cooldown_multiplier)."""
+    if isinstance(exc, ProviderCallError):
+        if exc.kind == "http":
+            if exc.status_code in policy.retry_on_status:
+                return (True, 1)
+            if exc.status_code in policy.retry_on_channel_error:
+                return (True, 2)
+            return (False, 0)
+        if exc.kind in ("network", "timeout", "invalid_response"):
+            return (bool(policy.retry_on_network_error), 1)
+        if exc.kind == "config":
+            return (bool(policy.retry_on_channel_error), 2)
+    return (False, 0)
+
+
+def _resolve_candidate_worker_config(
     cfg: WorkerConfig,
-    messages: list[dict[str, Any]],
+    cand: RouteCandidate,
+) -> WorkerConfig:
+    if cand.provider == cfg.provider_id and (cand.timeout_sec is None or cand.timeout_sec == cfg.timeout_sec):
+        return cfg
+    if cand.provider == cfg.provider_id and cand.timeout_sec is not None:
+        return WorkerConfig(
+            base_url=cfg.base_url,
+            api_key=cfg.api_key,
+            default_model=cand.model,
+            allowed_models=cfg.allowed_models,
+            timeout_sec=cand.timeout_sec,
+            max_concurrency=cfg.max_concurrency,
+            max_file_bytes=cfg.max_file_bytes,
+            model_tiers=cfg.model_tiers,
+            provider_id=cfg.provider_id,
+            provider_name=cfg.provider_name,
+            extra_headers=cfg.extra_headers,
+            model_params=cfg.model_params,
+            max_mcp_response_chars=cfg.max_mcp_response_chars,
+            routing=cfg.routing,
+            providers_snapshot=cfg.providers_snapshot,
+            default_tier=cfg.default_tier,
+            failover_override=cfg.failover_override,
+            explicit_provider=cfg.explicit_provider,
+            explicit_model=cfg.explicit_model,
+            explicit_endpoint=cfg.explicit_endpoint,
+        )
+    pdata = cfg.get_provider_snapshot(cand.provider)
+    if not pdata:
+        raise ProviderCallError(
+            f"路由候选引用了未配置的提供商 `{cand.provider}`",
+            kind="config",
+            provider_id=cand.provider,
+            model_id=cand.model,
+        )
+    try:
+        return _instantiate_provider_config(
+            cand.provider,
+            pdata,
+            model_override=cand.model,
+            timeout_override=cand.timeout_sec,
+            require_model=True,
+            use_global_env=False,
+            routing=cfg.routing,
+            providers_snapshot_tuple=cfg.providers_snapshot,
+        )
+    except Exception as exc:
+        raise ProviderCallError(
+            f"提供商 `{cand.provider}` 模型 `{cand.model}` 配置不可用: {exc}",
+            kind="config",
+            provider_id=cand.provider,
+            model_id=cand.model,
+        ) from exc
+
+
+def _order_candidates_for_tier(
+    tier_obj: RoutingTier,
+    strategy: str,
+    max_attempts: int,
+) -> tuple[list[RouteCandidate], list[dict[str, Any]]]:
+    """Order enabled candidates by strategy & process-local cooldown (with half-open probe)."""
+    enabled = list(tier_obj.enabled_candidates())
+    if not enabled:
+        return ([], [])
+    now = time.monotonic()
+    healthy: list[RouteCandidate] = []
+    cooling: list[tuple[float, float, str, RouteCandidate]] = []
+    for c in enabled:
+        in_cd, rem, marked_ts, reason = _get_cooldown_info(c.provider, c.model, now)
+        if in_cd:
+            cooling.append((marked_ts, rem, reason, c))
+        else:
+            healthy.append(c)
+
+    if strategy == "round_robin" and len(healthy) > 1:
+        with _ROUTING_LOCK:
+            cur = _RR_CURSORS.get(tier_obj.key, 0) % len(healthy)
+            _RR_CURSORS[tier_obj.key] = (cur + 1) % len(healthy)
+        healthy = healthy[cur:] + healthy[:cur]
+
+    cooling.sort(key=lambda item: item[0])
+    skipped_notes: list[dict[str, Any]] = []
+    if healthy:
+        for _marked, rem, reason, c in cooling:
+            skipped_notes.append({
+                "provider": c.provider,
+                "model": c.model,
+                "ok": False,
+                "skipped_cooldown": True,
+                "cooldown_remaining_sec": round(rem, 1),
+                "error": reason,
+            })
+        ordered = healthy + [c for _, _, _, c in cooling]
+    else:
+        ordered = [c for _, _, _, c in cooling]
+
+    return (ordered[:max(1, max_attempts)], skipped_notes)
+
+
+def _plan_route_candidates(
+    cfg: WorkerConfig,
     *,
     model: str | None = None,
+    tier: str | None = None,
+    allow_failover: bool | None = None,
+) -> tuple[list[RouteCandidate], str | None, FailoverPolicy, list[dict[str, Any]]]:
+    """Resolve ordered candidate queue, active tier key, failover policy, and skipped cooldown notes."""
+    routing = cfg.routing
+    policy = routing.failover if routing else FailoverPolicy()
+    eff_failover = allow_failover if allow_failover is not None else cfg.failover_override
+
+    raw_tier = (tier or "").strip() or (cfg.default_tier if not (model or "").strip() else None)
+    raw_model = (model or "").strip()
+
+    # Case 1: Explicit model passed (or resolved via --model / LLM_WORKER_MODEL)
+    if raw_model or (cfg.explicit_model and not raw_tier):
+        spec_pid, clean_model = split_provider_model(raw_model or cfg.default_model)
+        target_pid = spec_pid or cfg.provider_id
+        primary = RouteCandidate(provider=target_pid, model=clean_model, enabled=True)
+
+        explicit_fo = (
+            bool(eff_failover)
+            if eff_failover is not None
+            else bool(routing.failover.explicit_model_failover if (routing and routing.enabled) else False)
+        )
+        if not explicit_fo or routing is None:
+            return ([primary], None, policy, [])
+
+        matches = routing.find_tiers_containing(spec_pid or target_pid, clean_model)
+        if not matches and not spec_pid:
+            matches = routing.find_tiers_containing(None, clean_model)
+        if not matches:
+            return ([primary], None, policy, [])
+
+        tier_obj, idx = matches[0]
+        enabled = list(tier_obj.enabled_candidates())
+        matched_primary = enabled[idx]
+        rest = [c for i, c in enumerate(enabled) if i != idx]
+        now = time.monotonic()
+        healthy_rest: list[RouteCandidate] = []
+        cooling_rest: list[tuple[float, RouteCandidate]] = []
+        for c in rest:
+            in_cd, _rem, marked_ts, _reason = _get_cooldown_info(c.provider, c.model, now)
+            if in_cd:
+                cooling_rest.append((marked_ts, c))
+            else:
+                healthy_rest.append(c)
+        cooling_rest.sort(key=lambda item: item[0])
+
+        in_cd, rem, _marked, reason = _get_cooldown_info(matched_primary.provider, matched_primary.model, now)
+        skipped: list[dict[str, Any]] = []
+        if in_cd and healthy_rest:
+            skipped.append({
+                "provider": matched_primary.provider,
+                "model": matched_primary.model,
+                "ok": False,
+                "skipped_cooldown": True,
+                "cooldown_remaining_sec": round(rem, 1),
+                "error": reason,
+            })
+            ordered = healthy_rest + [matched_primary] + [c for _, c in cooling_rest]
+        else:
+            ordered = [matched_primary] + healthy_rest + [c for _, c in cooling_rest]
+        return (ordered[:max(1, policy.max_attempts)], tier_obj.key, policy, skipped)
+
+    # Case 2: Tier routing (explicit `tier` or enabled `routing.default_tier`)
+    target_tier_name = raw_tier
+    if not target_tier_name and routing and routing.enabled and not cfg.explicit_provider and not cfg.explicit_endpoint:
+        target_tier_name = routing.default_tier
+
+    if target_tier_name:
+        if routing is not None:
+            tier_obj = routing.find_tier(target_tier_name)
+            if tier_obj is not None:
+                eff_strategy = tier_obj.strategy or routing.strategy
+                max_att = 1 if eff_failover is False else policy.max_attempts
+                ordered, skipped = _order_candidates_for_tier(tier_obj, eff_strategy, max_att)
+                if ordered:
+                    return (ordered, tier_obj.key, policy, skipped)
+        low_key = target_tier_name.lower()
+        for tkey, _label, tmodels in cfg.model_tiers:
+            if (
+                tkey.lower() == low_key
+                or (low_key == "low" and "low" in tkey.lower())
+                or (low_key == "mid" and "mid" in tkey.lower())
+                or (low_key == "high" and "high" in tkey.lower())
+            ):
+                if tmodels:
+                    return ([RouteCandidate(provider=cfg.provider_id, model=tmodels[0])], tkey, policy, [])
+        raise ValueError(f"档位 `{target_tier_name}` 未配置可用候选模型，请在配置或 Web UI 中为该档位添加模型")
+
+    # Case 3: Legacy direct v1/v2 default_model
+    return ([RouteCandidate(provider=cfg.provider_id, model=cfg.default_model)], None, policy, [])
+
+
+def _chat_completion_single(
+    cfg: WorkerConfig,
+    use_model: str,
+    messages: list[dict[str, Any]],
+    *,
     temperature: float | None = None,
     max_tokens: int | None = None,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
 ) -> dict[str, Any]:
-    use_model = (model or cfg.default_model).strip()
     _enforce_allowed_model(use_model, cfg.allowed_models)
     mp = cfg.get_model_params(use_model)
     body = _build_chat_payload(
@@ -733,7 +1599,13 @@ def chat_completion(
     resp = http_json(cfg, "/chat/completions", method="POST", payload=body)
     choices = resp.get("choices") or []
     if not choices or not isinstance(choices, list):
-        raise RuntimeError(f"模型响应缺少 choices: {json.dumps(resp, ensure_ascii=False)[:300]}")
+        raise ProviderCallError(
+            f"模型响应缺少 choices: {json.dumps(resp, ensure_ascii=False)[:300]}",
+            status_code=None,
+            kind="invalid_response",
+            provider_id=cfg.provider_id,
+            model_id=use_model,
+        )
     msg = choices[0].get("message") or {}
     content = msg.get("content")
     if isinstance(content, list):
@@ -744,6 +1616,7 @@ def chat_completion(
     raw_tcs = msg.get("tool_calls")
     tool_calls = raw_tcs if isinstance(raw_tcs, list) else []
     out: dict[str, Any] = {
+        "provider_id": cfg.provider_id,
         "requested_model": use_model,
         "served_model": resp.get("model") or use_model,
         "content": content_str,
@@ -754,6 +1627,83 @@ def chat_completion(
     if tool_calls:
         out["tool_calls"] = tool_calls
     return out
+
+
+def chat_completion(
+    cfg: WorkerConfig,
+    messages: list[dict[str, Any]],
+    *,
+    model: str | None = None,
+    tier: str | None = None,
+    allow_failover: bool | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+) -> dict[str, Any]:
+    candidates, active_tier, policy, skipped_notes = _plan_route_candidates(
+        cfg,
+        model=model,
+        tier=tier,
+        allow_failover=allow_failover,
+    )
+    attempts: list[dict[str, Any]] = list(skipped_notes)
+    last_exc: Exception | None = None
+
+    for idx, cand in enumerate(candidates):
+        try:
+            cand_cfg = _resolve_candidate_worker_config(cfg, cand)
+            out = _chat_completion_single(
+                cand_cfg,
+                cand.model,
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
+            _clear_cooldown(cand.provider, cand.model)
+            attempts.append({
+                "provider": cand.provider,
+                "model": cand.model,
+                "ok": True,
+            })
+            out["tier"] = active_tier
+            out["failover_used"] = bool(idx > 0 or skipped_notes)
+            out["attempts"] = attempts
+            return out
+        except Exception as exc:
+            last_exc = exc
+            retryable, mult = _should_failover(exc, policy)
+            status_code = exc.status_code if isinstance(exc, ProviderCallError) else None
+            attempts.append({
+                "provider": cand.provider,
+                "model": cand.model,
+                "ok": False,
+                "status_code": status_code,
+                "error": str(exc)[:220],
+            })
+            if retryable and mult > 0 and policy.cooldown_sec > 0:
+                cd_sec = min(3600, policy.cooldown_sec * mult)
+                _mark_cooldown(cand.provider, cand.model, cd_sec, str(exc))
+            if not retryable or idx + 1 >= len(candidates):
+                if len(attempts) > 1 and isinstance(exc, RuntimeError):
+                    summary = "; ".join(
+                        f"{a['provider']}::{a['model']}({a.get('status_code') or ('cooling' if a.get('skipped_cooldown') else 'err')})"
+                        for a in attempts
+                    )
+                    raise ProviderCallError(
+                        f"全部候选模型调用失败 [{summary}]；最后错误: {exc}",
+                        status_code=status_code,
+                        kind=exc.kind if isinstance(exc, ProviderCallError) else "unknown",
+                        provider_id=cand.provider,
+                        model_id=cand.model,
+                    ) from exc
+                raise
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("没有可用的候选模型")
 
 
 def _parse_file_spec(raw: str) -> tuple[str, int | None, int | None]:
@@ -905,6 +1855,8 @@ def run_ask(
     prompt: str,
     system: str | None = None,
     model: str | None = None,
+    tier: str | None = None,
+    allow_failover: bool | None = None,
     temperature: float | None = None,
     files: list[str] | None = None,
     file_ranges: list[dict[str, Any]] | None = None,
@@ -929,6 +1881,8 @@ def run_ask(
         cfg,
         messages,
         model=model,
+        tier=tier,
+        allow_failover=allow_failover,
         temperature=temperature,
     )
     if attached_meta:
@@ -1520,22 +2474,72 @@ def test_model_connection(
     }
 
 
+def _build_routing_summary(cfg: WorkerConfig) -> dict[str, Any] | None:
+    if cfg.routing is None:
+        return None
+    r = cfg.routing
+    now = time.monotonic()
+    tiers_out: list[dict[str, Any]] = []
+    for t in r.tiers:
+        cands_out: list[dict[str, Any]] = []
+        for c in t.candidates:
+            in_cd, rem, _marked, reason = _get_cooldown_info(c.provider, c.model, now)
+            item = c.to_dict()
+            item["in_cooldown"] = in_cd
+            if in_cd:
+                item["cooldown_remaining_sec"] = round(rem, 1)
+                item["cooldown_reason"] = reason
+            cands_out.append(item)
+        tiers_out.append({
+            "tier": t.key,
+            "label": t.label,
+            "aliases": list(t.aliases),
+            "allow_auto_delegate": t.allow_auto_delegate,
+            "strategy": t.strategy or r.strategy,
+            "candidates": cands_out,
+        })
+    return {
+        "enabled": r.enabled,
+        "default_tier": r.default_tier,
+        "strategy": r.strategy,
+        "explicit_model_failover": r.failover.explicit_model_failover,
+        "max_attempts": r.failover.max_attempts,
+        "cooldown_sec": r.failover.cooldown_sec,
+        "tiers": tiers_out,
+        "configured_providers": [
+            {"id": pid, "name": str(pdata.get("name") or pid)}
+            for pid, pdata in cfg.providers_snapshot
+        ],
+    }
+
+
 def list_models(cfg: WorkerConfig) -> dict[str, Any]:
-    data = http_json(cfg, "/models", method="GET")
-    raw_models = data.get("data") or []
-    all_ids = sorted(
-        {str(m.get("id")).strip() for m in raw_models if isinstance(m, dict) and m.get("id")}
-    )
+    active_error: str | None = None
+    all_ids: list[str] = []
+    try:
+        data = http_json(cfg, "/models", method="GET")
+        raw_models = data.get("data") or []
+        all_ids = sorted(
+            {str(m.get("id")).strip() for m in raw_models if isinstance(m, dict) and m.get("id")}
+        )
+    except Exception as exc:
+        if cfg.routing and cfg.routing.enabled:
+            active_error = str(exc)
+        else:
+            raise
+
     tier_map = _tier_of(cfg)
     tiers = [
         {"tier": key, "label": label, "models": list(models)}
         for key, label, models in cfg.model_tiers
     ]
     params_map = {mid: mp.to_dict() for mid, mp in cfg.model_params}
+    routing_summary = _build_routing_summary(cfg)
+
     if cfg.allowed_models:
         raw_set = set(all_ids)
         visible_ids = [m for m in cfg.allowed_models if m in raw_set]
-        return {
+        out: dict[str, Any] = {
             "provider": cfg.provider_id,
             "base_url": cfg.base_url,
             "default_model": cfg.default_model,
@@ -1548,16 +2552,22 @@ def list_models(cfg: WorkerConfig) -> dict[str, Any]:
             "unavailable_allowed_models": [m for m in cfg.allowed_models if m not in raw_set],
             "filtered_out_count": len([m for m in all_ids if m not in cfg.allowed_models]),
         }
-    return {
-        "provider": cfg.provider_id,
-        "base_url": cfg.base_url,
-        "default_model": cfg.default_model,
-        "tiers": tiers,
-        "model_tier_labels": {m: tier_map[m] for m in all_ids if m in tier_map},
-        "model_params": {m: params_map[m] for m in all_ids if m in params_map},
-        "count": len(all_ids),
-        "models": all_ids,
-    }
+    else:
+        out = {
+            "provider": cfg.provider_id,
+            "base_url": cfg.base_url,
+            "default_model": cfg.default_model,
+            "tiers": tiers,
+            "model_tier_labels": {m: tier_map[m] for m in all_ids if m in tier_map},
+            "model_params": {m: params_map[m] for m in all_ids if m in params_map},
+            "count": len(all_ids),
+            "models": all_ids,
+        }
+    if active_error:
+        out["active_provider_error"] = active_error
+    if routing_summary is not None:
+        out["routing"] = routing_summary
+    return out
 
 
 def _collect_audit_targets(
@@ -1627,6 +2637,8 @@ def run_audit(
     extensions: list[str] | None = None,
     checklist: list[str] | None = None,
     model: str | None = None,
+    tier: str | None = None,
+    allow_failover: bool | None = None,
     max_workers: int | None = None,
     output_path: str | None = None,
 ) -> dict[str, Any]:
@@ -1639,7 +2651,8 @@ def run_audit(
     rules = checklist if checklist else DEFAULT_AUDIT_CHECKLIST
     checklist_text = "\n".join(f"{i}. {item}" for i, item in enumerate(rules, 1))
     use_model = (model or cfg.default_model).strip()
-    _enforce_allowed_model(use_model, cfg.allowed_models)
+    if model and "::" not in model and not (cfg.routing and cfg.routing.enabled):
+        _enforce_allowed_model(use_model, cfg.allowed_models)
     workers = max(1, min(6, max_workers or cfg.max_concurrency))
 
     system_prompt = (
@@ -1685,7 +2698,9 @@ def run_audit(
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                model=use_model,
+                model=model,
+                tier=tier,
+                allow_failover=allow_failover,
                 temperature=0.1,
                 max_tokens=4096,
             )
@@ -1716,6 +2731,10 @@ def run_audit(
                 "file": rel,
                 "status": "ok",
                 "truncated": truncated,
+                "provider": res.get("provider_id"),
+                "model": res.get("served_model") or res.get("requested_model"),
+                "tier": res.get("tier"),
+                "failover_used": bool(res.get("failover_used", False)),
                 "summary": str(parsed.get("summary") or ""),
                 "findings": norm_findings,
                 "usage": res.get("usage") or {},
@@ -1743,6 +2762,7 @@ def run_audit(
 
     report = {
         "model": use_model,
+        "tier": tier or cfg.default_tier,
         "root": str(base_root),
         "total_files": len(results),
         "counts": counts,
@@ -1947,6 +2967,8 @@ def run_compile_loop(
     check_cmd: str,
     max_iters: int = 3,
     model: str | None = None,
+    tier: str | None = None,
+    allow_failover: bool | None = None,
     dry_run: bool = False,
     baseline_check: bool = True,
     check_timeout_sec: int = 180,
@@ -1960,7 +2982,8 @@ def run_compile_loop(
     max_iters = max(1, min(8, int(max_iters)))
     allowed_map = _normalize_allowed_files(root, allowed_files)
     use_model = (model or cfg.default_model).strip()
-    _enforce_allowed_model(use_model, cfg.allowed_models)
+    if model and "::" not in model and not (cfg.routing and cfg.routing.enabled):
+        _enforce_allowed_model(use_model, cfg.allowed_models)
 
     system_prompt = (
         "你是代码修改执行助手，只能修改明确允许的文件，并使验收命令通过。\n"
@@ -2032,12 +3055,17 @@ def run_compile_loop(
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                model=use_model,
+                model=model,
+                tier=tier,
+                allow_failover=allow_failover,
                 temperature=0.15,
                 max_tokens=8192,
             )
             usage = res.get("usage") or {}
             total_tokens += int(usage.get("total_tokens") or 0)
+            entry["provider"] = res.get("provider_id")
+            entry["model"] = res.get("served_model") or res.get("requested_model")
+            entry["failover_used"] = bool(res.get("failover_used", False))
             entry["usage"] = usage
             if not res["content"]:
                 raise ValueError(
@@ -2106,6 +3134,7 @@ def run_compile_loop(
     return {
         "status": "dry_run_ok" if (dry_run and passed) else ("passed" if passed else "failed"),
         "model": use_model,
+        "tier": tier or cfg.default_tier,
         "workdir": str(root),
         "check_cmd": check_cmd,
         "baseline_returncode": baseline_rc,
@@ -2238,7 +3267,9 @@ MCP_TOOLS = [
                 "root": {"type": "string", "description": "可选，解析 files 相对路径的根目录（传此项时强制禁止越界读取）"},
                 "max_total_bytes": {"type": "integer", "description": "可选，所有附件合计字节上限（默认 240000）"},
                 "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
-                "model": {"type": "string", "description": "可选子模型 ID，须在网关可用列表内（默认取配置中的 default_model）"},
+                "tier": {"type": "string", "description": "可选，按上级路由档位派发（如 low / mid / high），自动按首选+备用顺序故障转移"},
+                "model": {"type": "string", "description": "可选子模型 ID（支持 provider::model 跨源直连；默认直连不切备，除非配置开启 explicit_model_failover 或传 allow_failover=true）"},
+                "allow_failover": {"type": "boolean", "description": "可选，单次覆盖是否允许自动切备"},
                 "temperature": {"type": "number", "description": "采样温度，默认 0.2"},
                 "max_response_chars": {"type": "integer", "description": "可选，覆盖本次 MCP 回传字符预算上限（默认 4500）"},
             },
@@ -2256,8 +3287,10 @@ MCP_TOOLS = [
                 "git_diff": {"type": "boolean", "description": "是否自动纳入 git diff --name-only HEAD 变动文件"},
                 "extensions": {"type": "array", "items": {"type": "string"}, "description": "可选，仅审计指定后缀如 ['.py', '.ts']"},
                 "checklist": {"type": "array", "items": {"type": "string"}, "description": "可选，自定义审计清单条目"},
-                "model": {"type": "string", "description": "可选子模型 ID，须在网关可用列表内（默认取配置中的 default_model）"},
+                "tier": {"type": "string", "description": "可选，按上级路由档位派发（如 low / mid），自动跨源容灾与冷却跳过"},
+                "model": {"type": "string", "description": "可选子模型 ID（支持 provider::model，默认直连不切备）"},
                 "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
+                "allow_failover": {"type": "boolean", "description": "可选，单次覆盖是否允许自动切备"},
                 "max_workers": {"type": "integer", "description": "并发数（1..6，默认 3）"},
                 "output_path": {"type": "string", "description": "可选，将报告写入 .json 或 .md 文件"},
                 "max_response_chars": {"type": "integer", "description": "可选，覆盖本次 MCP 回传字符预算上限（默认 4500）"},
@@ -2275,8 +3308,10 @@ MCP_TOOLS = [
                 "task": {"type": "string", "description": "明确的任务契约、接口约束与禁止事项"},
                 "check_cmd": {"type": "string", "description": "确定性验收命令（如 pytest / cmake --build / npm run build）"},
                 "max_iters": {"type": "integer", "description": "最大修复轮次（1..8，默认 3）"},
-                "model": {"type": "string", "description": "可选子模型 ID，须在网关可用列表内（默认取配置中的 default_model）"},
+                "tier": {"type": "string", "description": "可选，按上级路由档位派发（如 low / mid），自动跨源故障转移"},
+                "model": {"type": "string", "description": "可选子模型 ID（支持 provider::model，默认直连不切备）"},
                 "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
+                "allow_failover": {"type": "boolean", "description": "可选，单次覆盖是否允许自动切备"},
                 "dry_run": {"type": "boolean", "description": "若为 true，只校验模型方案不写盘"},
                 "baseline_check": {"type": "boolean", "description": "是否在首轮前先跑一次基线 check_cmd（默认 true）"},
                 "max_response_chars": {"type": "integer", "description": "可选，覆盖本次 MCP 回传字符预算上限（默认 4500）"},
@@ -2312,9 +3347,12 @@ MCP_TOOLS = [
                 "allowed_files": {"type": "array", "items": {"type": "string"}, "description": "允许写入的精确相对路径白名单"},
                 "allowed_globs": {"type": "array", "items": {"type": "string"}, "description": "允许写入的相对通配符白名单（如 ['src/foo/*.py', 'tests/test_*.py']）"},
                 "check_cmd": {"type": "string", "description": "确定性验收命令（如 pytest / npm test）"},
-                "model": {"type": "string", "description": "可选主执行子模型 ID（默认 default_model）"},
-                "fallback_model": {"type": "string", "description": "可选同级/中价备援模型 ID，首模型受阻时自动升档一次（禁高价档）"},
+                "tier": {"type": "string", "description": "可选主执行档位（如 low / mid），单步请求遇 429/5xx/断连时同档位自动横向切备"},
+                "fallback_tier": {"type": "string", "description": "可选纵向升档目标档位（如 mid），逻辑受阻时自动升档一次（禁自动下放的高价档除外）"},
+                "model": {"type": "string", "description": "可选主执行子模型 ID（支持 provider::model，默认直连不切备）"},
+                "fallback_model": {"type": "string", "description": "可选同级/中价备援模型 ID（支持 provider::model），首模型受阻时自动升档一次（禁高价档）"},
                 "provider": {"type": "string", "description": "可选，指定配置中的提供商 ID"},
+                "allow_failover": {"type": "boolean", "description": "可选，单次覆盖是否允许同档位自动切备"},
                 "max_steps": {"type": "integer", "description": "最大自治步数（1..24，默认 14）"},
                 "max_tokens_budget": {"type": "integer", "description": "子代理单任务 Token 上限（默认 120000）"},
                 "wall_timeout_sec": {"type": "integer", "description": "子代理墙钟超时秒数（默认 300）"},
@@ -2339,13 +3377,21 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
         return list_models(cfg)
 
     if name == "worker_ask":
-        cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
+        allow_fo = args.get("allow_failover") if "allow_failover" in args else None
+        cfg = resolve_config(
+            provider=args.get("provider"),
+            model=args.get("model"),
+            tier=args.get("tier"),
+            allow_failover=allow_fo,
+        )
         temp_arg = float(args["temperature"]) if args.get("temperature") is not None else None
         return run_ask(
             cfg,
             prompt=str(args["prompt"]),
             system=args.get("system"),
             model=args.get("model"),
+            tier=args.get("tier"),
+            allow_failover=allow_fo,
             temperature=temp_arg,
             files=[str(x) for x in (args.get("files") or [])],
             file_ranges=args.get("file_ranges"),
@@ -2354,7 +3400,13 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
         )
 
     if name == "worker_audit":
-        cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
+        allow_fo = args.get("allow_failover") if "allow_failover" in args else None
+        cfg = resolve_config(
+            provider=args.get("provider"),
+            model=args.get("model"),
+            tier=args.get("tier"),
+            allow_failover=allow_fo,
+        )
         return run_audit(
             cfg,
             files=[str(x) for x in (args.get("files") or [])],
@@ -2363,12 +3415,20 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             extensions=args.get("extensions"),
             checklist=args.get("checklist"),
             model=args.get("model"),
+            tier=args.get("tier"),
+            allow_failover=allow_fo,
             max_workers=args.get("max_workers"),
             output_path=args.get("output_path"),
         )
 
     if name == "worker_compile_loop":
-        cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
+        allow_fo = args.get("allow_failover") if "allow_failover" in args else None
+        cfg = resolve_config(
+            provider=args.get("provider"),
+            model=args.get("model"),
+            tier=args.get("tier"),
+            allow_failover=allow_fo,
+        )
         return run_compile_loop(
             cfg,
             workdir=str(args["workdir"]),
@@ -2377,6 +3437,8 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             check_cmd=str(args["check_cmd"]),
             max_iters=int(args.get("max_iters", 3)),
             model=args.get("model"),
+            tier=args.get("tier"),
+            allow_failover=allow_fo,
             dry_run=bool(args.get("dry_run", False)),
             baseline_check=bool(args.get("baseline_check", True)),
         )
@@ -2392,7 +3454,13 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
 
     if name == "dispatch_subproject_task":
         import llm_worker_agent
-        cfg = resolve_config(provider=args.get("provider"), model=args.get("model"))
+        allow_fo = args.get("allow_failover") if "allow_failover" in args else None
+        cfg = resolve_config(
+            provider=args.get("provider"),
+            model=args.get("model"),
+            tier=args.get("tier"),
+            allow_failover=allow_fo,
+        )
         return llm_worker_agent.dispatch_subproject_task(
             cfg,
             task=str(args["task"]),
@@ -2402,7 +3470,10 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             allowed_globs=[str(x) for x in (args.get("allowed_globs") or [])],
             check_cmd=args.get("check_cmd"),
             model=args.get("model"),
+            tier=args.get("tier"),
             fallback_model=args.get("fallback_model"),
+            fallback_tier=args.get("fallback_tier"),
+            allow_failover=allow_fo,
             max_steps=int(args.get("max_steps", 14)),
             max_tokens_budget=int(args.get("max_tokens_budget", 120000)),
             wall_timeout_sec=int(args.get("wall_timeout_sec", 300)),
@@ -2445,7 +3516,7 @@ def run_mcp_server() -> int:
                 _ok(req_id, {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "llm-worker", "version": "2.0.0"},
+                    "serverInfo": {"name": "llm-worker", "version": "2.1.0"},
                 })
             elif method == "notifications/initialized":
                 return
@@ -2523,10 +3594,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--mcp", action="store_true", help="以 MCP stdio 服务器模式运行")
     ap.add_argument("--provider", help="选择配置中的提供商 ID（默认使用 active_provider）")
+    ap.add_argument("--tier", help="按上级路由档位派发（如 low / mid / high），自动跨源故障转移")
     ap.add_argument(
         "--model",
-        help="覆盖默认子模型 ID（须在网关可用列表内）",
+        help="覆盖默认子模型 ID（支持 provider::model 跨源直连；默认直连不切备）",
     )
+    fo_group = ap.add_mutually_exclusive_group()
+    fo_group.add_argument("--allow-failover", dest="allow_failover", action="store_true", default=None, help="强制允许本次调用故障自动切备")
+    fo_group.add_argument("--no-failover", dest="allow_failover", action="store_false", help="强制禁用本次调用故障自动切备（严格直连）")
     ap.add_argument("--base-url", help="覆盖 OpenAI 兼容网关 base_url")
     ap.add_argument("--api-key", help="覆盖 API key（建议改用环境变量或 key 文件）")
     ap.add_argument("--key-file", help="API key 文件路径")
@@ -2555,7 +3630,8 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--root", dest="ask_root", help="解析 --file 相对路径的根目录（禁止越界）")
     ask.add_argument("--max-total-bytes", type=int, help="所有附件合计字节上限（默认 240000）")
     ask.add_argument("--temperature", type=float, default=None)
-    ask.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID")
+    ask.add_argument("--tier", dest="sub_tier", help="可选，按上级路由档位派发")
+    ask.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID（支持 provider::model）")
 
     aud = sub.add_parser("audit", help="并发派发静态审计初筛")
     aud.add_argument("files", nargs="*", help="待审计的文件或目录")
@@ -2565,7 +3641,8 @@ def build_parser() -> argparse.ArgumentParser:
     aud.add_argument("--rule", action="append", help="自定义审计清单条目（可重复）")
     aud.add_argument("--workers", type=int, help="并发数（1..6）")
     aud.add_argument("--output", help="输出报告路径（.json 或 .md）")
-    aud.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID")
+    aud.add_argument("--tier", dest="sub_tier", help="可选，按上级路由档位派发")
+    aud.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID（支持 provider::model）")
 
     cl = sub.add_parser("compile-loop", help="在白名单与隔离目录中运行『改代码 -> 验收命令』闭环")
     cl.add_argument("--workdir", required=True, help="目标工作目录（建议 git worktree）")
@@ -2575,7 +3652,8 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--max-iters", type=int, default=3)
     cl.add_argument("--dry-run", action="store_true", help="只校验模型输出的补丁，不落盘")
     cl.add_argument("--no-baseline", action="store_true", help="跳过首轮前的基线 check")
-    cl.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID")
+    cl.add_argument("--tier", dest="sub_tier", help="可选，按上级路由档位派发")
+    cl.add_argument("--model", dest="sub_model", help="可选，覆盖子模型 ID（支持 provider::model）")
 
     ag = sub.add_parser("agent", help="派发受控自治子代理（自主只读探索 -> 白名单改码 -> 验收循环，产物落盘）")
     ag.add_argument("--repo", help="主 Git 仓库根目录（写任务默认自动创建隔离 worktree）")
@@ -2587,7 +3665,9 @@ def build_parser() -> argparse.ArgumentParser:
     ag.add_argument("--max-steps", type=int, default=14, help="最大步数（1..24，默认 14）")
     ag.add_argument("--max-tokens-budget", type=int, default=120000, help="Token 预算上限（默认 120000）")
     ag.add_argument("--wall-timeout", type=int, default=300, help="墙钟超时秒数（默认 300）")
-    ag.add_argument("--fallback-model", help="可选中价备援模型 ID，受阻时自动升档一次")
+    ag.add_argument("--tier", dest="sub_tier", help="可选主执行档位（如 low / mid）")
+    ag.add_argument("--fallback-tier", help="可选纵向升档目标档位（如 mid），逻辑受阻时自动升档一次")
+    ag.add_argument("--fallback-model", help="可选中价备援模型 ID（支持 provider::model），受阻时自动升档一次")
     ag.add_argument("--protocol", choices=["auto", "tools", "json"], default="auto", help="子代理工具协议")
     ag.add_argument("--worktree-name", help="可选自定义 worktree 名称")
     ag.add_argument("--base", default="HEAD", help="创建 worktree 时的基准提交/分支")
@@ -2642,9 +3722,12 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         effective_model = getattr(args, "sub_model", None) or args.model
+        effective_tier = getattr(args, "sub_tier", None) or args.tier
         cfg = resolve_config(
             provider=args.provider,
             model=effective_model,
+            tier=effective_tier,
+            allow_failover=args.allow_failover,
             base_url=args.base_url,
             api_key=args.api_key,
             key_file=args.key_file,
@@ -2692,6 +3775,8 @@ def main(argv: list[str] | None = None) -> int:
                 prompt=prompt,
                 system=args.system,
                 model=effective_model,
+                tier=effective_tier,
+                allow_failover=args.allow_failover,
                 temperature=args.temperature,
                 files=args.ask_files or [],
                 root=args.ask_root,
@@ -2709,6 +3794,8 @@ def main(argv: list[str] | None = None) -> int:
                 extensions=args.ext,
                 checklist=args.rule,
                 model=effective_model,
+                tier=effective_tier,
+                allow_failover=args.allow_failover,
                 max_workers=args.workers,
                 output_path=args.output,
             )
@@ -2724,6 +3811,8 @@ def main(argv: list[str] | None = None) -> int:
                 check_cmd=args.check,
                 max_iters=args.max_iters,
                 model=effective_model,
+                tier=effective_tier,
+                allow_failover=args.allow_failover,
                 dry_run=args.dry_run,
                 baseline_check=not args.no_baseline,
             )
@@ -2744,7 +3833,10 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_globs=args.allow_glob or [],
                 check_cmd=args.check,
                 model=effective_model,
+                tier=effective_tier,
                 fallback_model=args.fallback_model,
+                fallback_tier=args.fallback_tier,
+                allow_failover=args.allow_failover,
                 max_steps=args.max_steps,
                 max_tokens_budget=args.max_tokens_budget,
                 wall_timeout_sec=args.wall_timeout,
