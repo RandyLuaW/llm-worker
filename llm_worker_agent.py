@@ -763,6 +763,10 @@ def dispatch_subproject_task(
     max_tokens_budget = max(4000, min(500000, int(max_tokens_budget)))
     wall_timeout_sec = max(30, min(1800, int(wall_timeout_sec)))
     check_timeout_sec = max(10, min(600, int(check_timeout_sec)))
+    wall_deadline = t_start + wall_timeout_sec
+
+    def _remaining_wall(reserve_sec: float = 0.0) -> float:
+        return max(0.0, wall_deadline - time.monotonic() - reserve_sec)
 
     # 1. Resolve workdir / optional auto worktree isolation
     wt_created = False
@@ -804,7 +808,8 @@ def dispatch_subproject_task(
     last_check_rc: int | None = None
     last_check_out = ""
     if clean_check_cmd and baseline_check and not read_only:
-        baseline_rc, last_check_out = llm_worker._run_check_cmd(root, clean_check_cmd, timeout_sec=check_timeout_sec)
+        base_check_to = min(check_timeout_sec, max(5, int(_remaining_wall(5.0))))
+        baseline_rc, last_check_out = llm_worker._run_check_cmd(root, clean_check_cmd, timeout_sec=base_check_to)
         last_check_rc = baseline_rc
 
     # 3. Tool runtime state
@@ -991,7 +996,8 @@ def dispatch_subproject_task(
         if name == "run_check":
             if not clean_check_cmd:
                 raise ValueError("本次任务未配置 check_cmd")
-            rc, out = llm_worker._run_check_cmd(root, clean_check_cmd, timeout_sec=check_timeout_sec)
+            eff_chk_to = min(check_timeout_sec, max(5, int(_remaining_wall(5.0))))
+            rc, out = llm_worker._run_check_cmd(root, clean_check_cmd, timeout_sec=eff_chk_to)
             check_runs += 1
             last_check_rc = rc
             last_check_out = out
@@ -1018,7 +1024,8 @@ def dispatch_subproject_task(
             give_up = bool(args.get("give_up", False))
             if not give_up and clean_check_cmd and not dry_run and not read_only:
                 if last_check_rc != 0 or dirty_since_last_check:
-                    rc, out = llm_worker._run_check_cmd(root, clean_check_cmd, timeout_sec=check_timeout_sec)
+                    eff_fin_to = min(check_timeout_sec, max(5, int(_remaining_wall(5.0))))
+                    rc, out = llm_worker._run_check_cmd(root, clean_check_cmd, timeout_sec=eff_fin_to)
                     check_runs += 1
                     last_check_rc = rc
                     last_check_out = out
@@ -1161,7 +1168,8 @@ def dispatch_subproject_task(
         return True
 
     for step in range(1, max_steps + 1):
-        if (time.monotonic() - t_start) >= wall_timeout_sec:
+        step_rem = _remaining_wall(5.0)
+        if (time.monotonic() - t_start) >= wall_timeout_sec or step_rem < 5.0:
             stop_reason = "wall_timeout"
             break
         if total_tokens >= max_tokens_budget:
@@ -1183,12 +1191,17 @@ def dispatch_subproject_task(
                 max_tokens=4096,
                 tools=tool_schemas if use_native_tools else None,
                 tool_choice="auto" if use_native_tools else None,
+                total_timeout_sec=step_rem,
             )
         except Exception as exc:
             if use_native_tools and proto == "auto" and _is_tools_unsupported_error(str(exc)):
                 use_native_tools = False
                 messages[0] = {"role": "system", "content": _build_system_prompt(False)}
                 trace.append({"step": step, "event": "protocol_fallback", "to": "json", "error": str(exc)[:200]})
+                fb_rem = _remaining_wall(3.0)
+                if fb_rem < 3.0:
+                    stop_reason = "wall_timeout"
+                    break
                 res = llm_worker.chat_completion(
                     cfg,
                     messages,
@@ -1197,7 +1210,16 @@ def dispatch_subproject_task(
                     allow_failover=allow_failover,
                     temperature=0.15,
                     max_tokens=4096,
+                    total_timeout_sec=fb_rem,
                 )
+            elif (
+                isinstance(exc, llm_worker.ProviderCallError)
+                and exc.kind == "timeout"
+                and (time.monotonic() - t_start) >= max(1.0, wall_timeout_sec - 6.0)
+            ):
+                stop_reason = "wall_timeout"
+                trace.append({"step": step, "event": "wall_timeout", "error": str(exc)[:400]})
+                break
             else:
                 stop_reason = f"llm_error: {str(exc)[:200]}"
                 trace.append({"step": step, "event": "llm_error", "error": str(exc)[:400]})

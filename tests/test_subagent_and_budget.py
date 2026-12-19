@@ -394,7 +394,7 @@ class SubAgentAndBudgetTests(unittest.TestCase):
                 task="Fix ZeroDivisionError in safe_div to return 0.0 when b == 0.",
                 repo=str(repo_dir),
                 allowed_globs=["math_*.py"],
-                check_cmd=f'"{sys.executable}" -m unittest test_math_mod.py',
+                check_cmd=f'"{sys.executable}" -B -m unittest test_math_mod.py',
                 max_steps=8,
             )
             self.assertEqual(res["status"], "passed")
@@ -426,7 +426,7 @@ class SubAgentAndBudgetTests(unittest.TestCase):
                 task="Fix ZeroDivisionError in safe_div.",
                 repo=str(repo_dir),
                 allowed_files=["math_mod.py"],
-                check_cmd=f'"{sys.executable}" -m unittest test_math_mod.py',
+                check_cmd=f'"{sys.executable}" -B -m unittest test_math_mod.py',
                 max_steps=8,
                 protocol="auto",
             )
@@ -462,7 +462,7 @@ class SubAgentAndBudgetTests(unittest.TestCase):
                 task="Fix ZeroDivisionError in safe_div.",
                 repo=str(repo_dir),
                 allowed_files=["math_mod.py"],
-                check_cmd=f'"{sys.executable}" -m unittest test_math_mod.py',
+                check_cmd=f'"{sys.executable}" -B -m unittest test_math_mod.py',
                 fallback_model="mid-model",
                 max_steps=10,
             )

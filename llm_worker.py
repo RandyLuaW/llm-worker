@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -93,6 +95,56 @@ DEFAULT_FAILOVER_CONFIG: dict[str, Any] = {
 }
 
 VALID_ROUTING_STRATEGIES = ("priority_failover", "round_robin")
+DEFAULT_MCP_TOTAL_TIMEOUT_SEC = 360
+_STDERR_LOG_LOCK = threading.Lock()
+_IN_MCP_SERVER = False
+_MCP_LOG_MAX_BYTES = 1024 * 1024
+_SUBPROCESS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _get_mcp_log_path() -> Path | None:
+    raw = os.environ.get("LLM_WORKER_MCP_LOG_FILE")
+    if raw is not None:
+        s = raw.strip()
+        if not s or s.lower() in ("0", "false", "none", "off"):
+            return None
+        return Path(s).expanduser()
+    return USER_CONFIG_PATH.parent / "mcp.log"
+
+
+def _get_mcp_total_timeout_sec() -> int:
+    raw = os.environ.get("LLM_WORKER_MCP_TOTAL_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            val = int(float(raw))
+            if val > 0:
+                return max(30, min(1800, val))
+        except ValueError:
+            pass
+    return DEFAULT_MCP_TOTAL_TIMEOUT_SEC
+
+
+def _log_mcp(msg: str) -> None:
+    if not _IN_MCP_SERVER and not os.environ.get("LLM_WORKER_DEBUG_LOG"):
+        return
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[llm-worker {ts} pid={os.getpid()}] {msg}\n"
+    with _STDERR_LOG_LOCK:
+        try:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+        except Exception:
+            pass
+        log_path = _get_mcp_log_path()
+        if log_path is not None:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                if log_path.exists() and log_path.stat().st_size >= _MCP_LOG_MAX_BYTES:
+                    os.replace(log_path, log_path.with_name(log_path.name + ".1"))
+                with log_path.open("a", encoding="utf-8", errors="replace") as fh:
+                    fh.write(line)
+            except Exception:
+                pass
 
 
 class ProviderCallError(RuntimeError):
@@ -1150,12 +1202,46 @@ def _is_loopback_url(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
-def _urlopen_for(url: str, req: urllib.request.Request, timeout: int):
+def _urlopen_for(url: str, req: urllib.request.Request, timeout: float | int):
     # Bypass system HTTP proxies for loopback gateways so 127.0.0.1 calls never get hijacked.
     if _is_loopback_url(url):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         return opener.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _set_response_socket_timeout(resp: Any, timeout_sec: float) -> None:
+    """Best-effort tighten the underlying socket timeout on an open urllib/http.client response."""
+    rem = max(0.05, float(timeout_sec))
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    for obj in (resp, fp, raw, getattr(raw, "_sock", None)):
+        if obj is None:
+            continue
+        for target in (obj, getattr(obj, "_sock", None)):
+            if target is not None and hasattr(target, "settimeout"):
+                try:
+                    target.settimeout(rem)
+                except Exception:
+                    pass
+
+
+def _force_close_response(resp: Any) -> None:
+    """Best-effort close response and raw socket to unblock a stalled read."""
+    if resp is None:
+        return
+    try:
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None)
+        raw_sock = getattr(raw, "_sock", None)
+        if raw_sock is not None:
+            raw_sock.close()
+    except Exception:
+        pass
+    try:
+        resp.close()
+    except Exception:
+        pass
 
 
 def _http_request_json(
@@ -1165,7 +1251,7 @@ def _http_request_json(
     *,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
-    timeout_sec: int = 120,
+    timeout_sec: float | int = 120,
     extra_headers: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
 ) -> Any:
     clean_base = _validate_base_url(base_url)
@@ -1184,15 +1270,60 @@ def _http_request_json(
         data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-    try:
-        with _urlopen_for(url, req, timeout_sec) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        err_body = ""
+    eff_timeout = max(0.5, float(timeout_sec))
+    deadline = time.monotonic() + eff_timeout
+    done = threading.Event()
+    timed_out = threading.Event()
+    box: dict[str, Any] = {"raw": None, "exc": None, "http_err": None, "resp": None}
+
+    def _worker() -> None:
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
-        except Exception:
-            pass
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("wall deadline reached before connect")
+            with _urlopen_for(url, req, rem) as resp:
+                box["resp"] = resp
+                if timed_out.is_set():
+                    return
+                chunks: list[bytes] = []
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or timed_out.is_set():
+                        raise TimeoutError("wall deadline exceeded while reading response")
+                    _set_response_socket_timeout(resp, rem)
+                    chunk = resp.read(16384)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                box["raw"] = b"".join(chunks).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                _set_response_socket_timeout(exc, min(3.0, max(0.2, deadline - time.monotonic())))
+                err_body = exc.read(4096).decode("utf-8", errors="replace")[:500]
+            except Exception:
+                pass
+            box["http_err"] = (exc, err_body)
+        except BaseException as exc:
+            box["exc"] = exc
+        finally:
+            box["resp"] = None
+            done.set()
+
+    worker_thread = threading.Thread(target=_worker, name="llm-worker-http", daemon=True)
+    worker_thread.start()
+    wait_sec = max(0.05, deadline - time.monotonic())
+    if not done.wait(timeout=wait_sec):
+        timed_out.set()
+        _force_close_response(box.get("resp"))
+        raise ProviderCallError(
+            f"请求 {url} 超时（>{eff_timeout:g}s，墙钟硬中断）",
+            status_code=None,
+            kind="timeout",
+        )
+
+    if box["http_err"] is not None:
+        exc, err_body = box["http_err"]
         hint = ""
         if exc.code == 401:
             hint = "（请核对 API key / api_key_file 配置）"
@@ -1203,22 +1334,46 @@ def _http_request_json(
             status_code=exc.code,
             kind="http",
         ) from exc
-    except urllib.error.URLError as exc:
-        extra = ""
-        if _is_loopback_url(url):
-            extra = "；请确认本地网关已启动且 base_url 可达"
-        raise ProviderCallError(
-            f"无法连接到 {url}: {exc.reason}{extra}",
-            status_code=None,
-            kind="network",
-        ) from exc
-    except TimeoutError as exc:
-        raise ProviderCallError(
-            f"请求 {url} 超时（>{timeout_sec}s）",
-            status_code=None,
-            kind="timeout",
-        ) from exc
 
+    exc = box["exc"]
+    if exc is not None:
+        if isinstance(exc, urllib.error.URLError):
+            reason = exc.reason
+            if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+                raise ProviderCallError(
+                    f"请求 {url} 超时（>{eff_timeout:g}s）",
+                    status_code=None,
+                    kind="timeout",
+                ) from exc
+            extra = ""
+            if _is_loopback_url(url):
+                extra = "；请确认本地网关已启动且 base_url 可达"
+            raise ProviderCallError(
+                f"无法连接到 {url}: {reason}{extra}",
+                status_code=None,
+                kind="network",
+            ) from exc
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            raise ProviderCallError(
+                f"请求 {url} 超时（>{eff_timeout:g}s）",
+                status_code=None,
+                kind="timeout",
+            ) from exc
+        if isinstance(exc, (http.client.HTTPException, ConnectionError, OSError)):
+            if timed_out.is_set():
+                raise ProviderCallError(
+                    f"请求 {url} 超时（>{eff_timeout:g}s，墙钟硬中断）",
+                    status_code=None,
+                    kind="timeout",
+                ) from exc
+            raise ProviderCallError(
+                f"请求 {url} 连接中断: {exc}",
+                status_code=None,
+                kind="network",
+            ) from exc
+        raise exc
+
+    raw = box["raw"] if box["raw"] is not None else ""
     try:
         return json.loads(raw)
     except Exception as exc:
@@ -1235,14 +1390,16 @@ def http_json(
     *,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
+    timeout_sec_override: float | int | None = None,
 ) -> dict[str, Any]:
+    eff_timeout = cfg.timeout_sec if timeout_sec_override is None else timeout_sec_override
     parsed = _http_request_json(
         cfg.base_url,
         cfg.api_key,
         path,
         method=method,
         payload=payload,
-        timeout_sec=cfg.timeout_sec,
+        timeout_sec=eff_timeout,
         extra_headers=cfg.extra_headers,
     )
     if not isinstance(parsed, dict):
@@ -1584,6 +1741,7 @@ def _chat_completion_single(
     max_tokens: int | None = None,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
+    timeout_override: float | int | None = None,
 ) -> dict[str, Any]:
     _enforce_allowed_model(use_model, cfg.allowed_models)
     mp = cfg.get_model_params(use_model)
@@ -1596,7 +1754,13 @@ def _chat_completion_single(
         tools=tools,
         tool_choice=tool_choice,
     )
-    resp = http_json(cfg, "/chat/completions", method="POST", payload=body)
+    resp = http_json(
+        cfg,
+        "/chat/completions",
+        method="POST",
+        payload=body,
+        timeout_sec_override=timeout_override,
+    )
     choices = resp.get("choices") or []
     if not choices or not isinstance(choices, list):
         raise ProviderCallError(
@@ -1640,6 +1804,7 @@ def chat_completion(
     max_tokens: int | None = None,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
+    total_timeout_sec: float | int | None = None,
 ) -> dict[str, Any]:
     candidates, active_tier, policy, skipped_notes = _plan_route_candidates(
         cfg,
@@ -1649,10 +1814,64 @@ def chat_completion(
     )
     attempts: list[dict[str, Any]] = list(skipped_notes)
     last_exc: Exception | None = None
+    call_deadline = (
+        time.monotonic() + max(0.5, float(total_timeout_sec))
+        if (total_timeout_sec is not None and float(total_timeout_sec) > 0)
+        else None
+    )
+    min_failover_rem = (
+        min(10.0, max(0.5, float(total_timeout_sec) * 0.15))
+        if call_deadline is not None
+        else 0.0
+    )
+
+    def _summarize_attempts() -> str:
+        parts: list[str] = []
+        for a in attempts:
+            tag = (
+                a.get("status_code")
+                or ("cooling" if a.get("skipped_cooldown") else ("budget" if a.get("skipped_budget") else "err"))
+            )
+            ms = a.get("elapsed_ms")
+            suffix = f"/{ms}ms" if ms is not None else ""
+            parts.append(f"{a['provider']}::{a['model']}({tag}{suffix})")
+        return "; ".join(parts)
 
     for idx, cand in enumerate(candidates):
+        att_t0 = time.monotonic()
+        hop_timeout_override: float | None = None
+        if call_deadline is not None:
+            rem = call_deadline - time.monotonic()
+            if rem <= 0 or (idx > 0 and rem < min_failover_rem):
+                attempts.append({
+                    "provider": cand.provider,
+                    "model": cand.model,
+                    "ok": False,
+                    "skipped_budget": True,
+                    "error": f"总超时预算不足（剩余 {max(0.0, rem):.1f}s）",
+                })
+                _log_mcp(
+                    f"chat skip {cand.provider}::{cand.model} budget_exhausted rem={max(0.0, rem):.1f}s"
+                )
+                summary = _summarize_attempts()
+                raise ProviderCallError(
+                    f"调用已达总超时预算（>{float(total_timeout_sec):g}s）[{summary}]"
+                    + (f"；最后错误: {last_exc}" if last_exc is not None else ""),
+                    status_code=last_exc.status_code if isinstance(last_exc, ProviderCallError) else None,
+                    kind="timeout",
+                    provider_id=cand.provider,
+                    model_id=cand.model,
+                ) from last_exc
+
         try:
             cand_cfg = _resolve_candidate_worker_config(cfg, cand)
+            if call_deadline is not None:
+                rem = max(0.5, call_deadline - time.monotonic())
+                hop_timeout_override = min(float(cand_cfg.timeout_sec), rem)
+            eff_to = hop_timeout_override if hop_timeout_override is not None else float(cand_cfg.timeout_sec)
+            _log_mcp(
+                f"chat try[{idx + 1}/{len(candidates)}] {cand.provider}::{cand.model} timeout={eff_to:.1f}s"
+            )
             out = _chat_completion_single(
                 cand_cfg,
                 cand.model,
@@ -1661,19 +1880,24 @@ def chat_completion(
                 max_tokens=max_tokens,
                 tools=tools,
                 tool_choice=tool_choice,
+                timeout_override=hop_timeout_override,
             )
+            elapsed_ms = int((time.monotonic() - att_t0) * 1000)
             _clear_cooldown(cand.provider, cand.model)
             attempts.append({
                 "provider": cand.provider,
                 "model": cand.model,
                 "ok": True,
+                "elapsed_ms": elapsed_ms,
             })
+            _log_mcp(f"chat ok {cand.provider}::{cand.model} {elapsed_ms}ms")
             out["tier"] = active_tier
             out["failover_used"] = bool(idx > 0 or skipped_notes)
             out["attempts"] = attempts
             return out
         except Exception as exc:
             last_exc = exc
+            elapsed_ms = int((time.monotonic() - att_t0) * 1000)
             retryable, mult = _should_failover(exc, policy)
             status_code = exc.status_code if isinstance(exc, ProviderCallError) else None
             attempts.append({
@@ -1681,17 +1905,18 @@ def chat_completion(
                 "model": cand.model,
                 "ok": False,
                 "status_code": status_code,
+                "elapsed_ms": elapsed_ms,
                 "error": str(exc)[:220],
             })
+            _log_mcp(
+                f"chat fail {cand.provider}::{cand.model} {elapsed_ms}ms retryable={retryable} err={str(exc)[:160]}"
+            )
             if retryable and mult > 0 and policy.cooldown_sec > 0:
                 cd_sec = min(3600, policy.cooldown_sec * mult)
                 _mark_cooldown(cand.provider, cand.model, cd_sec, str(exc))
             if not retryable or idx + 1 >= len(candidates):
                 if len(attempts) > 1 and isinstance(exc, RuntimeError):
-                    summary = "; ".join(
-                        f"{a['provider']}::{a['model']}({a.get('status_code') or ('cooling' if a.get('skipped_cooldown') else 'err')})"
-                        for a in attempts
-                    )
+                    summary = _summarize_attempts()
                     raise ProviderCallError(
                         f"全部候选模型调用失败 [{summary}]；最后错误: {exc}",
                         status_code=status_code,
@@ -1862,6 +2087,7 @@ def run_ask(
     file_ranges: list[dict[str, Any]] | None = None,
     root: str | None = None,
     max_total_bytes: int | None = None,
+    total_timeout_sec: float | int | None = None,
 ) -> dict[str, Any]:
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
@@ -1884,6 +2110,7 @@ def run_ask(
         tier=tier,
         allow_failover=allow_failover,
         temperature=temperature,
+        total_timeout_sec=total_timeout_sec,
     )
     if attached_meta:
         res["attached_files"] = attached_meta
@@ -1946,11 +2173,10 @@ def _decode_bytes(raw: bytes) -> str:
 
 
 def _run_git(repo: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", "-c", "core.quotePath=false", "-C", str(repo), *args],
-        capture_output=True,
-        timeout=timeout,
-    )
+    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": timeout}
+    if _SUBPROCESS_CREATE_NO_WINDOW:
+        kwargs["creationflags"] = _SUBPROCESS_CREATE_NO_WINDOW
+    return subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(repo), *args], **kwargs)
 def _is_binary_bytes(sample: bytes) -> bool:
     return b"\x00" in sample
 
@@ -2641,6 +2867,7 @@ def run_audit(
     allow_failover: bool | None = None,
     max_workers: int | None = None,
     output_path: str | None = None,
+    total_timeout_sec: float | int | None = None,
 ) -> dict[str, Any]:
     base_root, targets = _collect_audit_targets(
         files, root=root, git_diff=git_diff, extensions=extensions
@@ -2654,6 +2881,11 @@ def run_audit(
     if model and "::" not in model and not (cfg.routing and cfg.routing.enabled):
         _enforce_allowed_model(use_model, cfg.allowed_models)
     workers = max(1, min(6, max_workers or cfg.max_concurrency))
+    audit_deadline = (
+        time.monotonic() + max(5.0, float(total_timeout_sec))
+        if (total_timeout_sec is not None and float(total_timeout_sec) > 0)
+        else None
+    )
 
     system_prompt = (
         "你是代码静态审计助手。只输出一个合法 JSON 对象，不要输出 markdown 之外的多余解释。\n"
@@ -2692,6 +2924,11 @@ def run_audit(
             f"文件内容（已带行号）：\n```\n{numbered}\n```"
         )
         try:
+            rem_budget: float | None = None
+            if audit_deadline is not None:
+                rem_budget = audit_deadline - time.monotonic()
+                if rem_budget <= 2.0:
+                    return {"file": rel, "status": "error", "error": "批量审计总超时预算已耗尽", "findings": []}
             res = chat_completion(
                 cfg,
                 [
@@ -2703,6 +2940,7 @@ def run_audit(
                 allow_failover=allow_failover,
                 temperature=0.1,
                 max_tokens=4096,
+                total_timeout_sec=rem_budget,
             )
             parsed = extract_json_payload(res["content"])
             if not isinstance(parsed, dict):
@@ -2929,20 +3167,46 @@ def _prepare_batch_edits(
     return {p: (rel_map[p], txt) for p, txt in staged.items()}
 
 
-def _run_check_cmd(workdir: Path, check_cmd: str, timeout_sec: int = 180) -> tuple[int, str]:
+def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5, creationflags=_SUBPROCESS_CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
     try:
-        proc = subprocess.run(
-            check_cmd,
-            cwd=str(workdir),
-            shell=True,
-            capture_output=True,
-            timeout=timeout_sec,
-        )
-        stdout_s = _decode_bytes(proc.stdout)
-        stderr_s = _decode_bytes(proc.stderr)
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+
+
+def _run_check_cmd(workdir: Path, check_cmd: str, timeout_sec: int = 180) -> tuple[int, str]:
+    env = os.environ.copy()
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    kwargs: dict[str, Any] = {
+        "cwd": str(workdir), "shell": True, "env": env,
+        "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+    }
+    if _SUBPROCESS_CREATE_NO_WINDOW:
+        kwargs["creationflags"] = _SUBPROCESS_CREATE_NO_WINDOW
+    proc = subprocess.Popen(check_cmd, **kwargs)
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout_sec)
+        stdout_s, stderr_s = _decode_bytes(out_b), _decode_bytes(err_b)
         combined = (stdout_s + ("\n" + stderr_s if stderr_s else "")).strip()
-        rc = proc.returncode
+        rc = int(proc.returncode or 0)
     except subprocess.TimeoutExpired as exc:
+        _terminate_process_tree(proc)
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
         out_part = _decode_bytes(exc.stdout) if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err_part = _decode_bytes(exc.stderr) if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         joined_timeout_out = (out_part + "\n" + err_part).strip()
@@ -2954,7 +3218,10 @@ def _run_check_cmd(workdir: Path, check_cmd: str, timeout_sec: int = 180) -> tup
 
 
 def _is_git_repo(workdir: Path) -> bool:
-    p = _run_git(workdir, ["rev-parse", "--is-inside-work-tree"], timeout=10)
+    try:
+        p = _run_git(workdir, ["rev-parse", "--is-inside-work-tree"], timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
     return p.returncode == 0 and _decode_bytes(p.stdout).strip() == "true"
 
 
@@ -2972,6 +3239,7 @@ def run_compile_loop(
     dry_run: bool = False,
     baseline_check: bool = True,
     check_timeout_sec: int = 180,
+    total_timeout_sec: float | int | None = None,
 ) -> dict[str, Any]:
     root = Path(workdir).resolve()
     if not root.is_dir():
@@ -3004,10 +3272,21 @@ def run_compile_loop(
         "4. 不要擅自删除无关注释、文档字符串或降级/跳过断言。"
     )
 
+    loop_deadline = (
+        time.monotonic() + max(10.0, float(total_timeout_sec))
+        if (total_timeout_sec is not None and float(total_timeout_sec) > 0)
+        else None
+    )
+
+    def _rem_loop_sec() -> float | None:
+        return (loop_deadline - time.monotonic()) if loop_deadline is not None else None
+
     baseline_rc = None
     baseline_out = ""
     if baseline_check and not dry_run:
-        baseline_rc, baseline_out = _run_check_cmd(root, check_cmd, timeout_sec=check_timeout_sec)
+        rem = _rem_loop_sec()
+        base_to = min(check_timeout_sec, max(5, int(rem - 5))) if rem is not None else check_timeout_sec
+        baseline_rc, baseline_out = _run_check_cmd(root, check_cmd, timeout_sec=base_to)
 
     iter_logs: list[dict[str, Any]] = []
     changed_all: set[str] = set()
@@ -3048,6 +3327,12 @@ def run_compile_loop(
         )
 
         entry: dict[str, Any] = {"iteration": it}
+        rem_iter = _rem_loop_sec()
+        if rem_iter is not None and rem_iter < 5.0:
+            entry["status"] = "timeout"
+            entry["error"] = f"编译循环总超时预算已耗尽（剩余 {max(0.0, rem_iter):.1f}s）"
+            iter_logs.append(entry)
+            break
         try:
             res = chat_completion(
                 cfg,
@@ -3060,6 +3345,7 @@ def run_compile_loop(
                 allow_failover=allow_failover,
                 temperature=0.15,
                 max_tokens=8192,
+                total_timeout_sec=(max(5.0, rem_iter - 3.0) if rem_iter is not None else None),
             )
             usage = res.get("usage") or {}
             total_tokens += int(usage.get("total_tokens") or 0)
@@ -3110,7 +3396,9 @@ def run_compile_loop(
             changed_all.add(rel_show)
 
         entry["written_files"] = written_rels
-        rc, out = _run_check_cmd(root, check_cmd, timeout_sec=check_timeout_sec)
+        rem_chk = _rem_loop_sec()
+        chk_to = min(check_timeout_sec, max(5, int(rem_chk - 2))) if rem_chk is not None else check_timeout_sec
+        rc, out = _run_check_cmd(root, check_cmd, timeout_sec=chk_to)
         final_rc = rc
         final_out = out
         entry["check_returncode"] = rc
@@ -3128,8 +3416,11 @@ def run_compile_loop(
 
     git_stat = ""
     if _is_git_repo(root):
-        gp = _run_git(root, ["status", "--short"], timeout=15)
-        git_stat = _decode_bytes(gp.stdout).strip()
+        try:
+            gp = _run_git(root, ["status", "--short"], timeout=15)
+            git_stat = _decode_bytes(gp.stdout).strip()
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            git_stat = f"(git status 不可用: {exc})"
 
     return {
         "status": "dry_run_ok" if (dry_run and passed) else ("passed" if passed else "failed"),
@@ -3376,13 +3667,17 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
         cfg = resolve_config(provider=args.get("provider"), base_url=args.get("base_url"), require_model=False)
         return list_models(cfg)
 
+    mcp_budget = _get_mcp_total_timeout_sec()
+
     if name == "worker_ask":
         allow_fo = args.get("allow_failover") if "allow_failover" in args else None
+        req_timeout = int(args["timeout_sec"]) if args.get("timeout_sec") is not None else None
         cfg = resolve_config(
             provider=args.get("provider"),
             model=args.get("model"),
             tier=args.get("tier"),
             allow_failover=allow_fo,
+            timeout_sec=req_timeout,
         )
         temp_arg = float(args["temperature"]) if args.get("temperature") is not None else None
         return run_ask(
@@ -3397,6 +3692,7 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             file_ranges=args.get("file_ranges"),
             root=args.get("root"),
             max_total_bytes=args.get("max_total_bytes"),
+            total_timeout_sec=mcp_budget,
         )
 
     if name == "worker_audit":
@@ -3419,6 +3715,7 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             allow_failover=allow_fo,
             max_workers=args.get("max_workers"),
             output_path=args.get("output_path"),
+            total_timeout_sec=mcp_budget,
         )
 
     if name == "worker_compile_loop":
@@ -3441,6 +3738,7 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             allow_failover=allow_fo,
             dry_run=bool(args.get("dry_run", False)),
             baseline_check=bool(args.get("baseline_check", True)),
+            total_timeout_sec=mcp_budget,
         )
 
     if name == "worker_worktree":
@@ -3476,7 +3774,7 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
             allow_failover=allow_fo,
             max_steps=int(args.get("max_steps", 14)),
             max_tokens_budget=int(args.get("max_tokens_budget", 120000)),
-            wall_timeout_sec=int(args.get("wall_timeout_sec", 300)),
+            wall_timeout_sec=int(args.get("wall_timeout_sec", min(300, max(60, mcp_budget - 30)))),
             baseline_check=bool(args.get("baseline_check", True)),
             dry_run=bool(args.get("dry_run", False)),
             read_only=bool(args.get("read_only", False)),
@@ -3490,13 +3788,25 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> Any:
 
 
 def run_mcp_server() -> int:
+    global _IN_MCP_SERVER
+    _IN_MCP_SERVER = True
     write_lock = threading.Lock()
+    closed = threading.Event()
+    _log_mcp(f"mcp start version=2.1.1 budget={_get_mcp_total_timeout_sec()}s")
 
     def _send(obj: dict[str, Any]) -> None:
+        if closed.is_set():
+            return
         line = json.dumps(obj, ensure_ascii=False) + "\n"
         with write_lock:
-            sys.stdout.write(line)
-            sys.stdout.flush()
+            if closed.is_set():
+                return
+            try:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                closed.set()
+                _log_mcp(f"mcp stdout closed: {exc}")
 
     def _ok(req_id: Any, result: Any) -> None:
         _send({"jsonrpc": "2.0", "id": req_id, "result": result})
@@ -3516,9 +3826,19 @@ def run_mcp_server() -> int:
                 _ok(req_id, {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "llm-worker", "version": "2.1.0"},
+                    "serverInfo": {"name": "llm-worker", "version": "2.1.1"},
+                    "instructions": (
+                        "External low/mid-tier sub-agent delegation bridge for offloading "
+                        "large-file reading/extraction (worker_ask), parallel static audits "
+                        "(worker_audit), and isolated bounded edits/tests (dispatch_subproject_task) "
+                        "to save parent context and tokens. Prefer over native spawn_agent for "
+                        "low/mid-complexity tasks; inspect schemas via ALL_TOOLS."
+                    ),
                 })
             elif method == "notifications/initialized":
+                return
+            elif method == "notifications/cancelled":
+                _log_mcp(f"mcp cancelled id={params.get('requestId')} reason={params.get('reason')}")
                 return
             elif method == "ping":
                 _ok(req_id, {})
@@ -3527,6 +3847,8 @@ def run_mcp_server() -> int:
             elif method == "tools/call":
                 tool_name = params.get("name")
                 tool_args = params.get("arguments") or {}
+                t_call0 = time.monotonic()
+                _log_mcp(f"mcp recv id={req_id} tool={tool_name} budget={_get_mcp_total_timeout_sec()}s")
                 try:
                     res = _dispatch_mcp_tool(str(tool_name), tool_args)
                     max_chars = tool_args.get("max_response_chars")
@@ -3547,8 +3869,10 @@ def run_mcp_server() -> int:
                         )
                     except ImportError:
                         text = json.dumps(res, ensure_ascii=False, indent=2)
+                    _log_mcp(f"mcp done id={req_id} tool={tool_name} ok=true elapsed={time.monotonic() - t_call0:.2f}s chars={len(text)}")
                     _ok(req_id, {"content": [{"type": "text", "text": text}]})
                 except Exception as exc:
+                    _log_mcp(f"mcp done id={req_id} tool={tool_name} ok=false elapsed={time.monotonic() - t_call0:.2f}s err={str(exc)[:180]}")
                     _ok(req_id, {
                         "content": [{"type": "text", "text": f"工具执行失败: {exc}"}],
                         "isError": True,
@@ -3560,28 +3884,49 @@ def run_mcp_server() -> int:
             if not is_notif:
                 _err(req_id, -32603, str(exc))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        futures: list[concurrent.futures.Future[Any]] = []
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    futures: list[concurrent.futures.Future[Any]] = []
+    still_count = 0
+    try:
         for raw_line in sys.stdin:
+            if closed.is_set():
+                break
+            futures = [f for f in futures if not f.done()]
             s = raw_line.strip()
             if not s:
                 continue
             try:
                 req = json.loads(s)
             except Exception as exc:
-                sys.stderr.write(f"[llm-worker] invalid json line: {exc}\n")
-                sys.stderr.flush()
+                _log_mcp(f"invalid json line: {exc}")
                 continue
             if not isinstance(req, dict):
-                sys.stderr.write("[llm-worker] ignored non-object jsonrpc payload\n")
-                sys.stderr.flush()
+                _log_mcp("ignored non-object jsonrpc payload")
                 continue
             if req.get("method") == "tools/call":
                 futures.append(pool.submit(_handle, req))
             else:
                 _handle(req)
-        for fut in futures:
-            fut.result()
+    except Exception as exc:
+        _log_mcp(f"mcp stdin error: {exc}")
+    finally:
+        pending = [f for f in futures if not f.done()]
+        _log_mcp(f"mcp stdin eof closed={closed.is_set()} pending={len(pending)}")
+        if pending and not closed.is_set():
+            _, still = concurrent.futures.wait(pending, timeout=10.0)
+            still_count = len(still)
+        else:
+            still_count = len(pending)
+        if still_count:
+            _log_mcp(f"mcp shutdown with {still_count} still-running calls")
+        pool.shutdown(wait=False, cancel_futures=True)
+        _log_mcp("mcp exit")
+        if still_count and __name__ == "__main__":
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(0)
     return 0
 
 

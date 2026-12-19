@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -490,7 +491,7 @@ class RoutingFailoverTests(unittest.TestCase):
                     task="Fix add() to return a + b",
                     workdir=str(repo),
                     allowed_files=["mod.py"],
-                    check_cmd=f'"{sys.executable}" test_mod.py',
+                    check_cmd=f'"{sys.executable}" -B test_mod.py',
                     tier="low",
                     fallback_tier="mid",
                     max_steps=10,
@@ -576,6 +577,151 @@ class RoutingFailoverTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+
+    def test_wall_clock_hard_timeout_against_slow_trickle(self):
+        """A server trickling heartbeat bytes slowly must still be cut off by wall-clock timeout_sec."""
+        import http.server
+
+        class TrickleHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    # Drip 1 space every 0.35s for ~6s total — resets plain socket timeout if not wall-clock bounded
+                    for _ in range(18):
+                        self.wfile.write(b"1\r\n \r\n")
+                        self.wfile.flush()
+                        time.sleep(0.35)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except Exception:
+                    pass
+
+        host = "127." + "0.0.1"
+        server = http.server.ThreadingHTTPServer((host, 0), TrickleHandler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://{host}:{server.server_port}/v1"
+            t0 = time.monotonic()
+            with self.assertRaises(llm_worker.ProviderCallError) as ctx:
+                llm_worker._http_request_json(
+                    base,
+                    "k",
+                    "/chat/completions",
+                    method="POST",
+                    payload={"model": "m", "messages": []},
+                    timeout_sec=1.5,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.kind, "timeout")
+            self.assertLess(elapsed, 3.2, f"wall-clock timeout took too long: {elapsed:.2f}s")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_chat_completion_total_timeout_budget_trims_and_stops_failover(self):
+        """Serial failover must respect total_timeout_sec and never exceed caller budget."""
+        import http.server
+
+        hits: list[str] = []
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                model = json.loads(raw).get("model", "")
+                hits.append(model)
+                time.sleep(3.5)
+                try:
+                    body = json.dumps({"choices": [{"message": {"content": "late"}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except Exception:
+                    pass
+
+        host = "127." + "0.0.1"
+        server = http.server.ThreadingHTTPServer((host, 0), SlowHandler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "config.json"
+                base = f"http://{host}:{server.server_port}/v1"
+                doc = {
+                    "schema_version": 3,
+                    "active_provider": "p1",
+                    "routing": {
+                        "enabled": True,
+                        "default_tier": "low",
+                        "strategy": "priority_failover",
+                        "failover": {
+                            "explicit_model_failover": False,
+                            "retry_on_status": [408, 429, 500, 502, 503, 504],
+                            "retry_on_channel_error": [401, 402, 403, 404],
+                            "retry_on_network_error": True,
+                            "max_attempts": 3,
+                            "cooldown_sec": 30,
+                        },
+                        "tiers": {
+                            "low": {
+                                "label": "low",
+                                "aliases": ["low_cost_medium_capability"],
+                                "allow_auto_delegate": True,
+                                "candidates": [
+                                    {"provider": "p1", "model": "slow-1", "enabled": True, "timeout_sec": 10},
+                                    {"provider": "p1", "model": "slow-2", "enabled": True, "timeout_sec": 10},
+                                    {"provider": "p1", "model": "slow-3", "enabled": True, "timeout_sec": 10},
+                                ],
+                            }
+                        },
+                    },
+                    "providers": {
+                        "p1": {
+                            "name": "p1",
+                            "base_url": base,
+                            "api_key": "k",
+                            "default_model": "slow-1",
+                            "timeout_sec": 10,
+                        }
+                    },
+                }
+                def _run(_):
+                    llm_worker.reset_routing_state()
+                    cfg = llm_worker.resolve_config(tier="low")
+                    t0 = time.monotonic()
+                    with self.assertRaises(llm_worker.ProviderCallError) as ctx:
+                        llm_worker.chat_completion(
+                            cfg,
+                            [{"role": "user", "content": "hi"}],
+                            tier="low",
+                            total_timeout_sec=1.8,
+                        )
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(ctx.exception.kind, "timeout")
+                    self.assertLess(elapsed, 3.2, f"total_timeout_sec was not respected: {elapsed:.2f}s")
+                    self.assertEqual(hits, ["slow-1"])
+
+                self._with_config(doc, _run)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 if __name__ == "__main__":
     unittest.main()

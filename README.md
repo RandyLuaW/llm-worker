@@ -101,6 +101,8 @@ python llm_worker.py ask --root ./myrepo --file "include/BigHeader.h:1-800" "列
 | 默认模型 | `LLM_WORKER_MODEL` | 支持 `provider::model` 语法；显式指定时默认严格直连 |
 | 用户配置文件 | `LLM_WORKER_CONFIG` | 默认 `~/.config/llm-worker/config.json` |
 | MCP 回传预算 | `LLM_WORKER_MAX_MCP_CHARS` | 默认 `4500`（范围 `1000..32000`），超限自动摘要并落盘 |
+| MCP 总超时预算 | `LLM_WORKER_MCP_TOTAL_TIMEOUT_SEC` | 默认 `360` 秒（范围 `30..1800`），按剩余预算裁剪单跳请求与验收命令超时 |
+| MCP 滚动日志 | `LLM_WORKER_MCP_LOG_FILE` | 默认 `~/.config/llm-worker/mcp.log`（超 1 MiB 自动轮转 `.1`）；设 `0`/`off` 关闭 |
 
 跨源路由配置示例（`~/.config/llm-worker/config.json`）：
 
